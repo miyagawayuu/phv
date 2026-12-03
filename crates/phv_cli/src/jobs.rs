@@ -68,8 +68,8 @@ pub fn list(project: &Path, failed: bool) -> ExitCode {
         println!("no jobs");
     }
     for j in &jobs {
-        let at = chrono::DateTime::from_timestamp_millis(j.at)
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        let at = phv_std::dates::Civil::from_secs(j.at.div_euclid(1000), 0)
+            .map(|c| format!("{} {:02}:{:02}:{:02} UTC", phv_std::dates::date_text(&c), c.hour, c.minute, c.second))
             .unwrap_or_default();
         // Rows come from the store, which others may write: every field is
         // escaped (found by the 1.1 audit: ids and names reached the terminal).

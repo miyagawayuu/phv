@@ -1345,11 +1345,10 @@ pub(crate) fn lookup(name: &str) -> Option<BuiltinFn> {
         },
         // __i18n_date(locale, timestamp, zone, style)
         "__i18n_date" => |vm, a| {
-            use chrono::Datelike;
             let style = date_style(vm, s(&a[3]))?;
             let tz = super::timez::zone(vm, s(&a[2]))?;
-            let t = super::timez::instant(vm, int(&a[1]), tz)?;
-            let fields = (t.year() as i64, t.month(), t.day(), t.weekday().number_from_monday());
+            let c = super::timez::instant(vm, int(&a[1]), &tz)?.civil;
+            let fields = (c.year as i64, c.month, c.day, c.weekday_from_monday() + 1);
             Ok(Value::str(format_date(format_of(s(&a[0])), style, fields)))
         },
         _ => return None,

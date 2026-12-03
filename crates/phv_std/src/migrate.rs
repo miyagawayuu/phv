@@ -102,7 +102,10 @@ impl Conn {
     /// Runs one migration and records it, in one transaction where the database allows.
     pub fn apply(&mut self, name: &str, sql: &str) -> Result<(), String> {
         let sum = checksum(sql);
-        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at = {
+            let (ts, nano) = crate::dates::now();
+            crate::dates::rfc3339_utc(ts, nano, false)
+        };
         match self {
             Conn::Sqlite(c, _) => {
                 c.execute_batch("BEGIN").map_err(|e| e.to_string())?;

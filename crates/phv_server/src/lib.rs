@@ -1652,7 +1652,10 @@ fn log_request(state: &State, ip: &str, method: &Method, path: &str, status: u16
     let line = format!("{method} {path} {status} {ms:.1}ms\n");
     let format = state.config.access_log.as_ref().map(|(_, f)| f).filter(|_| state.log.has_file());
     let Some(format) = format else { return state.log.line(line, None) };
-    let time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let time = {
+        let (ts, nano) = phv_std::dates::now();
+        phv_std::dates::rfc3339_utc(ts, nano, true)
+    };
     let access = match format {
         LogFormat::Text => {
             let path = path.replace('\\', "\\\\").replace('"', "\\\"");

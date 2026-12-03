@@ -1,8 +1,8 @@
 //! Dates, cryptography, encoding, files and environment variables.
 
+use crate::dates::{self, format_date, Civil, Moment, Zone};
 use crate::safefs::{self, DirGuard, FsError};
 use crate::{int, s};
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
 use hmac::{Hmac, Mac};
 use phv_vm::{BuiltinFn, Key, Value, Vm, VmError};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -19,125 +19,33 @@ pub(crate) fn reserve_date(vm: &Vm, fmt: &str) -> Result<(), VmError> {
     vm.reserve(fmt.len().saturating_mul(40))
 }
 
-pub(crate) fn format_date<Tz: TimeZone>(fmt: &str, t: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let mut out = String::new();
-    let mut chars = fmt.chars();
-    let wd = t.weekday().num_days_from_monday() as usize;
-    let offset_secs = t.offset().fix().local_minus_utc();
-    let offset = |colon: bool| {
-        let sign = if offset_secs < 0 { '-' } else { '+' };
-        let m = offset_secs.abs() / 60;
-        if colon {
-            format!("{sign}{:02}:{:02}", m / 60, m % 60)
-        } else {
-            format!("{sign}{:02}{:02}", m / 60, m % 60)
-        }
-    };
-    let leap = NaiveDate::from_ymd_opt(t.year(), 2, 29).is_some();
-    let days_in_month = {
-        let (y, m) = if t.month() == 12 { (t.year() + 1, 1) } else { (t.year(), t.month() + 1) };
-        NaiveDate::from_ymd_opt(y, m, 1).and_then(|d| d.pred_opt()).map(|d| d.day()).unwrap_or(30)
-    };
-    while let Some(c) = chars.next() {
-        let _ = match c {
-            'd' => write!(out, "{:02}", t.day()),
-            'D' => write!(out, "{}", &DAYS[wd][..3]),
-            'j' => write!(out, "{}", t.day()),
-            'S' => write!(
-                out,
-                "{}",
-                match (t.day() % 10, t.day() % 100) {
-                    (_, 11..=13) => "th",
-                    (1, _) => "st",
-                    (2, _) => "nd",
-                    (3, _) => "rd",
-                    _ => "th",
-                }
-            ),
-            'l' => write!(out, "{}", DAYS[wd]),
-            'N' => write!(out, "{}", wd + 1),
-            'w' => write!(out, "{}", t.weekday().num_days_from_sunday()),
-            'z' => write!(out, "{}", t.ordinal0()),
-            'W' => write!(out, "{:02}", t.iso_week().week()),
-            'F' => write!(out, "{}", MONTHS[t.month0() as usize]),
-            'M' => write!(out, "{}", &MONTHS[t.month0() as usize][..3]),
-            'm' => write!(out, "{:02}", t.month()),
-            'n' => write!(out, "{}", t.month()),
-            't' => write!(out, "{days_in_month}"),
-            'L' => write!(out, "{}", leap as u8),
-            'Y' => write!(out, "{}", t.year()),
-            'y' => write!(out, "{:02}", t.year() % 100),
-            'a' => write!(out, "{}", if t.hour() < 12 { "am" } else { "pm" }),
-            'A' => write!(out, "{}", if t.hour() < 12 { "AM" } else { "PM" }),
-            'g' => write!(out, "{}", (t.hour() + 11) % 12 + 1),
-            'G' => write!(out, "{}", t.hour()),
-            'h' => write!(out, "{:02}", (t.hour() + 11) % 12 + 1),
-            'H' => write!(out, "{:02}", t.hour()),
-            'i' => write!(out, "{:02}", t.minute()),
-            's' => write!(out, "{:02}", t.second()),
-            'v' => write!(out, "{:03}", t.timestamp_subsec_millis()),
-            'u' => write!(out, "{:06}", t.timestamp_subsec_micros()),
-            'P' => write!(out, "{}", offset(true)),
-            'O' => write!(out, "{}", offset(false)),
-            'Z' => write!(out, "{offset_secs}"),
-            // The zone's abbreviation (JST, CET) for a named zone; the offset otherwise.
-            'T' => write!(out, "{}", t.offset()),
-            'U' => write!(out, "{}", t.timestamp()),
-            'c' => write!(out, "{}", t.format("%Y-%m-%dT%H:%M:%S").to_string() + &offset(true)),
-            'r' => write!(out, "{}", t.format("%a, %d %b %Y %H:%M:%S ").to_string() + &offset(false)),
-            '\\' => match chars.next() {
-                Some(n) => write!(out, "{n}"),
-                None => Ok(()),
-            },
-            other => write!(out, "{other}"),
-        };
-    }
-    out
+fn local_at(ts: i64) -> Option<Moment> {
+    Moment::at(ts, 0, &Zone::Local)
 }
 
-fn local_at(ts: i64) -> Option<DateTime<Local>> {
-    Local.timestamp_opt(ts, 0).single()
-}
-
+/// `now`, `today`, `tomorrow`, `yesterday`, RFC 3339, or a date with an
+/// optional time (`2026-11-05 10:00`) in the system's zone.
 fn strtotime(text: &str) -> Option<i64> {
     let t = text.trim();
-    let now = Local::now();
-    let today = || now.date_naive().and_hms_opt(0, 0, 0);
-    let naive = match t {
-        "now" => return Some(now.timestamp()),
+    let now = Moment::now(&Zone::Local);
+    let today = || Civil::date(now.civil.year as i64, now.civil.month, now.civil.day);
+    let local = match t {
+        "now" => return Some(now.ts),
         "today" => today()?,
-        "tomorrow" => today()? + chrono::Duration::days(1),
-        "yesterday" => today()? - chrono::Duration::days(1),
+        "tomorrow" => today()?.add_days(1)?,
+        "yesterday" => today()?.add_days(-1)?,
         _ => {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
-                return Some(dt.timestamp());
+            if let Some(utc) = dates::parse_rfc3339(t) {
+                return Some(utc.secs());
             }
             let formats = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"];
-            match formats.iter().find_map(|f| NaiveDateTime::parse_from_str(t, f).ok()) {
+            match formats.iter().find_map(|f| dates::parse_datetime(t, f)) {
                 Some(d) => d,
-                None => NaiveDate::parse_from_str(t, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0)?,
+                None => dates::parse_date(t, "%Y-%m-%d")?,
             }
         }
     };
-    Local.from_local_datetime(&naive).earliest().map(|d| d.timestamp())
+    Zone::Local.resolve(&local).earliest()
 }
 
 // ----- crypto -----------------------------------------------------------------
@@ -376,7 +284,7 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
     let f: BuiltinFn = match name {
         "date" => |vm, a| {
             reserve_date(vm, s(&a[0]))?;
-            Ok(Value::str(format_date(s(&a[0]), &Local::now())))
+            Ok(Value::str(format_date(s(&a[0]), &Moment::now(&Zone::Local))))
         },
         "date_ts" => |vm, a| match local_at(int(&a[1])) {
             Some(t) => {
@@ -387,9 +295,9 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
         },
         "gmdate" => |vm, a| {
             reserve_date(vm, s(&a[0]))?;
-            Ok(Value::str(format_date(s(&a[0]), &Utc::now())))
+            Ok(Value::str(format_date(s(&a[0]), &Moment::now(&Zone::Utc))))
         },
-        "gmdate_ts" => |vm, a| match Utc.timestamp_opt(int(&a[1]), 0).single() {
+        "gmdate_ts" => |vm, a| match Moment::at(int(&a[1]), 0, &Zone::Utc) {
             Some(t) => {
                 reserve_date(vm, s(&a[0]))?;
                 Ok(Value::str(format_date(s(&a[0]), &t)))
@@ -400,20 +308,18 @@ pub fn lookup(name: &str) -> Option<BuiltinFn> {
             let n: Vec<i64> = a.iter().map(int).collect();
             // Out-of-range parts are an error, not silently wrapped (`as` would wrap).
             let u = |i: usize| u32::try_from(n[i]).ok();
-            let d = i32::try_from(n[5])
-                .ok()
-                .zip(u(3).zip(u(4)))
-                .and_then(|(y, (m, day))| NaiveDate::from_ymd_opt(y, m, day))
-                .and_then(|d| d.and_hms_opt(u(0)?, u(1)?, u(2)?))
-                .and_then(|d| Local.from_local_datetime(&d).earliest());
-            d.map(|d| Value::Int(d.timestamp())).ok_or_else(|| vm.throw("ValueError", "invalid date"))
+            let d = u(3)
+                .zip(u(4))
+                .and_then(|(m, day)| Civil::new(i32::try_from(n[5]).ok()? as i64, m, day, u(0)?, u(1)?, u(2)?))
+                .and_then(|d| Zone::Local.resolve(&d).earliest());
+            d.map(Value::Int).ok_or_else(|| vm.throw("ValueError", "invalid date"))
         },
         "checkdate" => |_, a| {
             let part = |i: usize| u32::try_from(int(&a[i])).ok();
             let ok = i32::try_from(int(&a[2]))
                 .ok()
                 .zip(part(0).zip(part(1)))
-                .is_some_and(|(y, (m, d))| NaiveDate::from_ymd_opt(y, m, d).is_some());
+                .is_some_and(|(y, (m, d))| dates::valid_date(y as i64, m, d));
             Ok(Value::Bool(ok))
         },
         "strtotime" => |_, a| Ok(strtotime(s(&a[0])).map(Value::Int).unwrap_or(Value::Null)),
@@ -661,15 +567,6 @@ fn form_urlencoded_byte_serialize(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn formats_dates_like_php() {
-        let t = Utc.with_ymd_and_hms(2026, 3, 7, 14, 5, 9).unwrap();
-        assert_eq!(format_date("Y-m-d H:i:s", &t), "2026-03-07 14:05:09");
-        assert_eq!(format_date("D, j M y g:ia", &t), "Sat, 7 Mar 26 2:05pm");
-        assert_eq!(format_date("l jS \\o\\f F", &t), "Saturday 7th of March");
-        assert_eq!(format_date("N t L P U", &t), format!("6 31 0 +00:00 {}", t.timestamp()));
-    }
 
     #[test]
     fn hashes_and_passwords() {

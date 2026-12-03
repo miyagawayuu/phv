@@ -170,7 +170,10 @@ fn reserve_log(vm: &Vm, a: &[Value]) -> Result<(), VmError> {
 }
 
 fn log(vm: &Vm, level: &str, a: &[Value]) {
-    let time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let time = {
+        let (ts, nano) = crate::dates::now();
+        crate::dates::rfc3339_utc(ts, nano, true)
+    };
     let mut line = format!("{time} {level} {}", log_value(s(&a[0])));
     if let Some(ctx) = a.get(1) {
         for (k, v) in map(ctx).iter() {

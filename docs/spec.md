@@ -2436,7 +2436,8 @@ DateTime::parse("2026-11-05 09:30", "Asia/Tokyo");    // ?DateTime
 ```
 
 A `DateTime` is an instant (`timestamp`, seconds since 1970-01-01 UTC) seen in an IANA time zone (`zone`, such as
-`"Asia/Tokyo"`, `"America/New_York"` or `"UTC"`). It never changes; its methods return new values.
+`"Asia/Tokyo"`, `"America/New_York"` or `"UTC"`). It never changes; its methods return new values. The zones come from
+the IANA time zone database bundled with PHV, the same on every platform; names are spelled as in the database.
 
 | Member | Description |
 |---|---|
@@ -3632,6 +3633,10 @@ Planned, in this order. Each release is audited before it is published, as befor
   interpreter computes builtins that take constant time (`strlen()`, `count()`, `min()`, `floor()` ...) without
   calling them, the JIT compiles `min()` and `max()` of ints, and the compiler folds expressions of constants that
   cannot fail.
+  Dates no longer use the unmaintained `chrono` and `chrono-tz` crates: the calendar, parsing and formatting are
+  PHV's own (accepting and writing exactly what they did), and the zones come from `jiff` with the IANA database
+  bundled (2026a, was 2025b). On Windows the system's zone now follows the IANA database too, so `date()` shows
+  historical offsets (Japan's summer time of 1948–1951, local mean time before 1888) as it does on Linux and macOS.
 
 Some features are left out on purpose, because they work against the design principles (§1): `eval`, variable
 variables, static properties and global variables, references (`&$x`), truthiness, `===`, `@`, `goto`, magic

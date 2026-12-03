@@ -25,4 +25,3 @@ toml.workspace = true
 semver.workspace = true
 bytes.workspace = true
 percent-encoding.workspace = true
-chrono.workspace = true

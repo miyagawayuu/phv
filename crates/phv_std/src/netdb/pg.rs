@@ -5,9 +5,12 @@ use super::jobs_add::JobsTx;
 use super::pool::{Driver, Pooled};
 use super::query_async::Scalar;
 use super::{R, RESET_BUDGET, RESET_TIMEOUT};
+use crate::dates::{self, Civil};
 use crate::db::{parts, render_sql, Dialect, ResultRows};
 use crate::pgmeter::{Meter, PgClient, Trip};
+use bytes::{BufMut, BytesMut};
 use phv_vm::{DatabaseSpec, Value, Vm, VmError};
+use postgres::types::IsNull;
 use postgres::types::ToSql;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -1022,10 +1025,10 @@ fn pg_encode(
                     out.put_slice(&uuid_parse(t).ok_or_else(|| format!("\"{t}\" is not a UUID"))?);
                     return Ok(IsNull::No);
                 }
-                Type::DATE => return parse_date(t)?.to_sql(ty, out),
-                Type::TIME => return parse_time(t)?.to_sql(ty, out),
-                Type::TIMESTAMP => return parse_datetime(t)?.to_sql(ty, out),
-                Type::TIMESTAMPTZ => return parse_datetime_tz(t)?.to_sql(ty, out),
+                Type::DATE => return pg_date_to_sql(&parse_date(t)?, out),
+                Type::TIME => return pg_time_to_sql(&parse_time(t)?, out),
+                Type::TIMESTAMP => return pg_timestamp_to_sql(&parse_datetime(t)?, out),
+                Type::TIMESTAMPTZ => return pg_timestamp_to_sql(&parse_datetime_tz(t)?, out),
                 _ => {}
             }
         }
@@ -1041,32 +1044,76 @@ fn is_text_type(ty: &postgres::types::Type) -> bool {
         || ty.name() == "citext"
 }
 
-fn parse_date(t: &str) -> Result<chrono::NaiveDate, BoxError> {
-    chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").map_err(|_| format!("\"{t}\" is not a date (YYYY-MM-DD)").into())
+fn parse_date(t: &str) -> Result<Civil, BoxError> {
+    dates::parse_date(t, "%Y-%m-%d").ok_or_else(|| format!("\"{t}\" is not a date (YYYY-MM-DD)").into())
 }
 
-fn parse_time(t: &str) -> Result<chrono::NaiveTime, BoxError> {
-    chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M"))
-        .map_err(|_| format!("\"{t}\" is not a time (HH:MM:SS)").into())
+fn parse_time(t: &str) -> Result<Civil, BoxError> {
+    dates::parse_time(t, "%H:%M:%S%.f")
+        .or_else(|| dates::parse_time(t, "%H:%M"))
+        .ok_or_else(|| format!("\"{t}\" is not a time (HH:MM:SS)").into())
 }
 
-fn parse_datetime(t: &str) -> Result<chrono::NaiveDateTime, BoxError> {
-    chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f"))
-        .or_else(|_| parse_date(t).map(|d| d.and_time(chrono::NaiveTime::MIN)).map_err(|_| ()))
-        .map_err(|_| format!("\"{t}\" is not a timestamp (YYYY-MM-DD HH:MM:SS)").into())
+fn parse_datetime(t: &str) -> Result<Civil, BoxError> {
+    dates::parse_datetime(t, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|| dates::parse_datetime(t, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|| dates::parse_date(t, "%Y-%m-%d"))
+        .ok_or_else(|| format!("\"{t}\" is not a timestamp (YYYY-MM-DD HH:MM:SS)").into())
 }
 
 /// A timestamp with an offset (`+09:00`, `Z`); without one it is taken as UTC.
-fn parse_datetime_tz(t: &str) -> Result<chrono::DateTime<chrono::Utc>, BoxError> {
-    let with_offset = chrono::DateTime::parse_from_rfc3339(t)
-        .or_else(|_| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f%:z"))
-        .or_else(|_| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f%#z"));
+fn parse_datetime_tz(t: &str) -> Result<Civil, BoxError> {
+    let with_offset = dates::parse_rfc3339(t)
+        .or_else(|| dates::parse_datetime_offset(t, "%Y-%m-%d %H:%M:%S%.f%:z"))
+        .or_else(|| dates::parse_datetime_offset(t, "%Y-%m-%d %H:%M:%S%.f%#z"));
     match with_offset {
-        Ok(d) => Ok(d.with_timezone(&chrono::Utc)),
-        Err(_) => Ok(parse_datetime(t)?.and_utc()),
+        Some(utc) => Ok(utc),
+        None => parse_datetime(t),
     }
+}
+
+// PostgreSQL's binary DATE is days, TIMESTAMP and TIMESTAMPTZ microseconds,
+// since 2000-01-01 (TIMESTAMPTZ in UTC); TIME is microseconds since midnight.
+const PG_EPOCH_DAYS: i64 = 10_957;
+
+fn pg_date_to_sql(c: &Civil, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    out.put_i32((c.days() - PG_EPOCH_DAYS) as i32);
+    Ok(IsNull::No)
+}
+
+fn pg_time_to_sql(c: &Civil, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    let secs = (c.hour * 3600 + c.minute * 60 + c.second) as i64;
+    out.put_i64((secs * 1_000_000_000 + c.nano as i64) / 1000);
+    Ok(IsNull::No)
+}
+
+fn pg_timestamp_to_sql(c: &Civil, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    // Truncated toward zero, as before; a leap second counts as one more second.
+    let nanos = (c.secs() - PG_EPOCH_DAYS * 86_400) as i128 * 1_000_000_000 + c.nano as i128;
+    out.put_i64(i64::try_from(nanos / 1000).map_err(|_| "value too large to transmit")?);
+    Ok(IsNull::No)
+}
+
+fn pg_be<const N: usize>(raw: &[u8]) -> Result<[u8; N], BoxError> {
+    raw.try_into().map_err(|_| "invalid message length".into())
+}
+
+fn pg_timestamp(raw: &[u8]) -> Result<Civil, BoxError> {
+    let micros = i64::from_be_bytes(pg_be(raw)?);
+    let nano = (micros.rem_euclid(1_000_000) * 1000) as u32;
+    Civil::from_secs(micros.div_euclid(1_000_000) + PG_EPOCH_DAYS * 86_400, nano)
+        .ok_or_else(|| "value too large to decode".into())
+}
+
+fn pg_date(raw: &[u8]) -> Result<Civil, BoxError> {
+    let days = i32::from_be_bytes(pg_be(raw)?) as i64;
+    Civil::from_secs((days + PG_EPOCH_DAYS) * 86_400, 0).ok_or_else(|| "value too large to decode".into())
+}
+
+fn pg_time(raw: &[u8]) -> Result<Civil, BoxError> {
+    // Past midnight wraps around, as before.
+    let micros = i64::from_be_bytes(pg_be(raw)?).rem_euclid(86_400_000_000);
+    Ok(Civil::from_secs(micros / 1_000_000, (micros % 1_000_000 * 1000) as u32).expect("a time of day"))
 }
 
 pub(super) fn uuid_parse(t: &str) -> Option<[u8; 16]> {
@@ -1233,14 +1280,10 @@ fn pg_decode(ty: &postgres::types::Type, raw: &[u8]) -> Result<Scalar, BoxError>
             }
             Scalar::Str(s)
         }
-        Type::DATE => Scalar::Str(chrono::NaiveDate::from_sql(ty, raw)?.format("%Y-%m-%d").to_string()),
-        Type::TIME => Scalar::Str(chrono::NaiveTime::from_sql(ty, raw)?.format("%H:%M:%S%.f").to_string()),
-        Type::TIMESTAMP => {
-            Scalar::Str(chrono::NaiveDateTime::from_sql(ty, raw)?.format("%Y-%m-%d %H:%M:%S%.f").to_string())
-        }
-        Type::TIMESTAMPTZ => Scalar::Str(
-            chrono::DateTime::<chrono::Utc>::from_sql(ty, raw)?.format("%Y-%m-%d %H:%M:%S%.f+00:00").to_string(),
-        ),
+        Type::DATE => Scalar::Str(dates::date_text(&pg_date(raw)?)),
+        Type::TIME => Scalar::Str(dates::time_text(&pg_time(raw)?)),
+        Type::TIMESTAMP => Scalar::Str(dates::datetime_text(&pg_timestamp(raw)?)),
+        Type::TIMESTAMPTZ => Scalar::Str(dates::datetime_text(&pg_timestamp(raw)?) + "+00:00"),
         Type::VOID => Scalar::Null,
         _ => {
             return Err(

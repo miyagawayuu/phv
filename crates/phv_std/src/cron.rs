@@ -7,8 +7,7 @@
 //! are restricted, a day matching either one matches. Names (`MON`, `JAN`) and
 //! the `@daily` forms are not accepted.
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use crate::dates::{Civil, Zone};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cron {
@@ -19,7 +18,7 @@ pub struct Cron {
     weekdays: u8,
     /// The day of the month and the day of the week were both restricted.
     either_day: bool,
-    tz: Tz,
+    tz: Zone,
 }
 
 /// One field: the set of its values, as bits.
@@ -71,8 +70,8 @@ impl Cron {
             ));
         };
         let tz = match tz {
-            None => Tz::UTC,
-            Some(name) => name.parse::<Tz>().map_err(|_| format!("unknown time zone \"{name}\""))?,
+            None => Zone::Utc,
+            Some(name) => Zone::named(name).ok_or_else(|| format!("unknown time zone \"{name}\""))?,
         };
         let (minutes, _) = field(mi, 0, 59, "minute")?;
         let (hours, _) = field(h, 0, 23, "hour")?;
@@ -94,15 +93,15 @@ impl Cron {
         })
     }
 
-    /// Whether the schedule runs in the minute that `at` falls in.
-    pub fn matches(&self, at: DateTime<Utc>) -> bool {
-        let t = self.tz.from_utc_datetime(&at.naive_utc());
-        let day = self.days & (1 << t.day()) != 0;
-        let weekday = self.weekdays & (1 << t.weekday().num_days_from_sunday()) != 0;
+    /// Whether the schedule runs in the minute that `at` (Unix time in seconds) falls in.
+    pub fn matches(&self, at: i64) -> bool {
+        let Some(t) = Civil::from_secs(at + self.tz.offset_at(at) as i64, 0) else { return false };
+        let day = self.days & (1 << t.day) != 0;
+        let weekday = self.weekdays & (1 << t.weekday_from_sunday()) != 0;
         let day_ok = if self.either_day { day || weekday } else { day && weekday };
-        self.minutes & (1 << t.minute()) != 0
-            && self.hours & (1 << t.hour()) != 0
-            && self.months & (1 << t.month()) != 0
+        self.minutes & (1 << t.minute) != 0
+            && self.hours & (1 << t.hour) != 0
+            && self.months & (1 << t.month) != 0
             && day_ok
     }
 
@@ -112,10 +111,8 @@ impl Cron {
         let mut out = Vec::new();
         let mut m = (from.div_euclid(60) + 1) * 60;
         while m <= to && out.len() < max {
-            if let Some(at) = Utc.timestamp_opt(m, 0).single() {
-                if self.matches(at) {
-                    out.push(m);
-                }
+            if Civil::from_secs(m, 0).is_some() && self.matches(m) {
+                out.push(m);
             }
             m += 60;
         }
@@ -127,8 +124,8 @@ impl Cron {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> i64 {
+        crate::dates::parse_rfc3339(s).unwrap().secs()
     }
 
     #[test]
@@ -176,20 +173,17 @@ mod tests {
         let c = Cron::parse("0 3 * * *", Some("Asia/Tokyo")).unwrap();
         assert!(c.matches(at("2026-11-05T18:00:00Z")));
         let c = Cron::parse("30 2 * * *", Some("America/New_York")).unwrap();
-        let day = |d: &str| {
-            c.due(at(&format!("{d}T00:00:00Z")).timestamp(), at(&format!("{d}T23:59:00Z")).timestamp() + 86_400, 10)
-                .len()
-        };
+        let day = |d: &str| c.due(at(&format!("{d}T00:00:00Z")), at(&format!("{d}T23:59:00Z")) + 86_400, 10).len();
         assert_eq!(day("2026-03-08"), 1, "the day before the change and none on it");
         let c = Cron::parse("30 1 * * *", Some("America/New_York")).unwrap();
-        let from = at("2026-11-01T04:00:00Z").timestamp();
+        let from = at("2026-11-01T04:00:00Z");
         assert_eq!(c.due(from, from + 4 * 3600, 10).len(), 2, "01:30 comes twice when summer time ends");
     }
 
     #[test]
     fn due_lists_the_minutes_after_from() {
         let c = Cron::parse("*/10 * * * *", None).unwrap();
-        let from = at("2026-11-06T00:00:00Z").timestamp();
+        let from = at("2026-11-06T00:00:00Z");
         assert_eq!(c.due(from, from + 3600, 100).len(), 6, "00:10 ... 01:00");
         assert_eq!(c.due(from - 1, from, 100), vec![from]);
         assert_eq!(c.due(from, from + 86_400, 3).len(), 3);

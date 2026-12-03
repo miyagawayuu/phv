@@ -212,7 +212,7 @@ pub fn build(from: &str, m: &Message) -> Result<String, String> {
         h.push_str(&format!("Reply-To: {}\r\n", m.reply_to));
     }
     h.push_str(&format!("Subject: {}\r\n", header_text(m.subject)));
-    h.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+    h.push_str(&format!("Date: {}\r\n", crate::dates::rfc2822_utc(crate::dates::now().0)));
     h.push_str(&format!("Message-ID: <{}@{domain}>\r\nMIME-Version: 1.0\r\n", crate::random_hex(16)));
     let part = |ct: &str, body: &str| {
         format!(
