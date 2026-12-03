@@ -748,6 +748,13 @@ impl<'a> FnC<'a> {
 
     fn expr_raw(&mut self, e: &HExpr, dst: Reg) {
         let off = e.span.start;
+        if !matches!(e.kind, HExprKind::Const(_)) {
+            if let Some(c) = fold(e) {
+                self.off = off;
+                self.load_const(dst, &c);
+                return;
+            }
+        }
         match &e.kind {
             HExprKind::Const(c) => {
                 self.off = off;
@@ -832,6 +839,14 @@ impl<'a> FnC<'a> {
                 self.patch(j, end);
             }
             HExprKind::Concat(items, html) => {
+                let merged;
+                let items = match (*html, merge_literals(items)) {
+                    (false, Some(m)) => {
+                        merged = m;
+                        &merged
+                    }
+                    _ => items,
+                };
                 let start = self.args(items);
                 self.off = off;
                 self.emit(Instr::Concat(dst, start, items.len() as u16, *html));
@@ -2098,8 +2113,114 @@ fn reference(t: &Type) -> bool {
 fn small_int(e: &HExpr) -> Option<i32> {
     match e.kind {
         HExprKind::Const(HConst::Int(n)) => i32::try_from(n).ok(),
+        HExprKind::Binary(..) | HExprKind::Unary(..) => match fold(e)? {
+            HConst::Int(n) => i32::try_from(n).ok(),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// The value of `e` when it is made of constants only and computing it can
+/// neither fail nor depend on anything at run time (PHP's optimizer folds
+/// such expressions too): `60 * 60`, `"a" . "b"`, `-1`, `1.5 * 2.0`,
+/// `3 > 2`. An int operation that would overflow, a division, a shift and a
+/// power are left to run time, which throws or computes as it always does.
+/// At most `FOLD_NODES` nodes are looked at, so a long expression is not
+/// walked again at each of its levels.
+fn fold(e: &HExpr) -> Option<HConst> {
+    let mut budget = FOLD_NODES;
+    fold_in(e, &mut budget)
+}
+
+const FOLD_NODES: usize = 32;
+
+/// The parts of a concatenation with each run of constant strings joined
+/// (`"a" . "b" . $s` has two parts); None when no run has two.
+fn merge_literals(items: &[HExpr]) -> Option<Vec<HExpr>> {
+    let lits: Vec<Option<std::rc::Rc<str>>> = items
+        .iter()
+        .map(|e| match fold(e) {
+            Some(HConst::Str(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if !lits.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
+        return None;
+    }
+    let mut out: Vec<HExpr> = Vec::with_capacity(items.len());
+    // The run of literals so far: its text, and its first part (for the span and type).
+    let mut run: Option<(String, &HExpr)> = None;
+    let flush = |out: &mut Vec<HExpr>, run: &mut Option<(String, &HExpr)>| {
+        if let Some((text, first)) = run.take() {
+            out.push(HExpr {
+                kind: HExprKind::Const(HConst::Str(text.into())),
+                ty: first.ty.clone(),
+                span: first.span,
+            });
+        }
+    };
+    for (item, lit) in items.iter().zip(lits) {
+        match (lit, &mut run) {
+            (Some(part), Some((text, _))) => text.push_str(&part),
+            (Some(part), None) => run = Some((part.to_string(), item)),
+            (None, _) => {
+                flush(&mut out, &mut run);
+                out.push(item.clone());
+            }
+        }
+    }
+    flush(&mut out, &mut run);
+    Some(out)
+}
+
+fn fold_in(e: &HExpr, budget: &mut usize) -> Option<HConst> {
+    *budget = budget.checked_sub(1)?;
+    Some(match &e.kind {
+        HExprKind::Const(c @ (HConst::Bool(_) | HConst::Int(_) | HConst::Float(_) | HConst::Str(_))) => c.clone(),
+        HExprKind::Unary(k, x) => match (k, fold_in(x, budget)?) {
+            (UnKind::NegI, HConst::Int(n)) => HConst::Int(n.checked_neg()?),
+            (UnKind::NegF, HConst::Float(f)) => HConst::Float(-f),
+            (UnKind::Not, HConst::Bool(b)) => HConst::Bool(!b),
+            (UnKind::BitNot, HConst::Int(n)) => HConst::Int(!n),
+            _ => return None,
+        },
+        HExprKind::Binary(k, a, b, swap) => {
+            let fa = fold_in(a, budget)?;
+            let fb = fold_in(b, budget)?;
+            let (x, y) = if *swap { (fb, fa) } else { (fa, fb) };
+            match (k, x, y) {
+                (BinKind::AddI, HConst::Int(x), HConst::Int(y)) => HConst::Int(x.checked_add(y)?),
+                (BinKind::SubI, HConst::Int(x), HConst::Int(y)) => HConst::Int(x.checked_sub(y)?),
+                (BinKind::MulI, HConst::Int(x), HConst::Int(y)) => HConst::Int(x.checked_mul(y)?),
+                (BinKind::BitAnd, HConst::Int(x), HConst::Int(y)) => HConst::Int(x & y),
+                (BinKind::BitOr, HConst::Int(x), HConst::Int(y)) => HConst::Int(x | y),
+                (BinKind::BitXor, HConst::Int(x), HConst::Int(y)) => HConst::Int(x ^ y),
+                (BinKind::EqI, HConst::Int(x), HConst::Int(y)) => HConst::Bool(x == y),
+                (BinKind::LtI, HConst::Int(x), HConst::Int(y)) => HConst::Bool(x < y),
+                (BinKind::LeI, HConst::Int(x), HConst::Int(y)) => HConst::Bool(x <= y),
+                (BinKind::AddF, HConst::Float(x), HConst::Float(y)) => HConst::Float(x + y),
+                (BinKind::SubF, HConst::Float(x), HConst::Float(y)) => HConst::Float(x - y),
+                (BinKind::MulF, HConst::Float(x), HConst::Float(y)) => HConst::Float(x * y),
+                _ => return None,
+            }
+        }
+        HExprKind::IntToFloat(x) => match fold_in(x, budget)? {
+            HConst::Int(n) => HConst::Float(n as f64),
+            _ => return None,
+        },
+        HExprKind::Concat(items, false) => {
+            let mut out = String::new();
+            for item in items {
+                match fold_in(item, budget)? {
+                    HConst::Str(part) => out.push_str(&part),
+                    _ => return None,
+                }
+            }
+            HConst::Str(out.into())
+        }
+        _ => return None,
+    })
 }
 
 fn bin_instr(k: BinKind, d: Reg, a: Reg, b: Reg) -> Instr {

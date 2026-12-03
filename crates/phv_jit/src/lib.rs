@@ -945,6 +945,11 @@ fn step(prog: &Program, sig: &NativeSig, ok: &[bool], ins: &Instr, st: &mut [K],
                     need(st, args.checked_add(1)?, K::Int)?;
                     K::List(E::Int)
                 }
+                ("min_int" | "max_int", 2) => {
+                    need(st, args, K::Int)?;
+                    need(st, args.checked_add(1)?, K::Int)?;
+                    K::Int
+                }
                 _ => return None,
             };
             // The interpreter moves arguments out of their registers.
@@ -3394,6 +3399,17 @@ impl<'a, 'b> Translator<'a, 'b> {
                     self.check_ctx();
                     self.moved_out(args);
                     self.moved_out(args + 1);
+                    self.set(dst, r);
+                }
+                Instr::CallBuiltin { dst, id, args, .. }
+                    if matches!(self.prog.builtin_names[id as usize].as_str(), "min_int" | "max_int") =>
+                {
+                    let (x, y) = (self.get(args), self.get(args + 1));
+                    let r = if self.prog.builtin_names[id as usize] == "min_int" {
+                        self.b.ins().smin(x, y)
+                    } else {
+                        self.b.ins().smax(x, y)
+                    };
                     self.set(dst, r);
                 }
                 Instr::CallBuiltin { dst, args, .. } if matches!(k(args), K::List(_) | K::Map(..)) => {

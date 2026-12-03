@@ -1,0 +1,40 @@
+<?phv
+// Expressions of constants are computed by the compiler when nothing can go
+// wrong; the results are those of running them. One that overflows is left
+// to run time, which throws.
+
+function day(int $days): int {
+    return $days * (60 * 60 * 24) + -(1 + 2) + (7 & 3) + (4 | 1) + (6 ^ 3) + ~0;
+}
+
+function label(string $name): string {
+    return "<" . "b" . ">" . $name . "</" . "b>" . ("!" . "?");
+}
+
+function ratio(float $x): float {
+    return $x * (1.5 * 2.0) + (0.1 + 0.2) - (10.0 - 0.5) + (float)(2 + 3);
+}
+
+function checks(): string {
+    $a = 3 > 2;
+    $b = 2 <= 2;
+    $c = 5 == 6;
+    $d = !(1 < 0);
+    return ($a ? "T" : "F") . ($b ? "T" : "F") . ($c ? "T" : "F") . ($d ? "T" : "F");
+}
+
+echo day(2), "\n";
+echo label("x"), "\n";
+echo ratio(2.0), " ", 0.1 + 0.2, "\n";
+echo checks(), "\n";
+echo 9223372036854775807 - 1 + 1, "\n";
+try {
+    echo 9223372036854775807 + 1, "\n";
+} catch (ArithmeticError $e) {
+    echo "overflow: ", $e->getMessage(), "\n";
+}
+try {
+    echo 4611686018427387904 * 2, "\n";
+} catch (ArithmeticError $e) {
+    echo "overflow: ", $e->getMessage(), "\n";
+}

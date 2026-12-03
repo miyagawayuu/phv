@@ -1,0 +1,133 @@
+<?phv
+// Chains of `yield from` relays behave as if each relay had its frame while
+// the innermost generator runs: values and keys pass through, a relay's
+// `catch` and `finally` see what leaves the leaf, a relay goes on after its
+// child returns, breaking out of the loop closes the chain, and traces list
+// every relay.
+
+function leaf(int $n, int $fail): Generator<string, int> {
+    for ($i = 0; $i < $n; $i++) {
+        if ($i == $fail) {
+            throw new RuntimeException("leaf failed at $i");
+        }
+        yield "k$i" => $i;
+    }
+}
+
+function relay(int $depth, int $n, int $fail): Generator<string, int> {
+    if ($depth == 0) {
+        yield from leaf($n, $fail);
+    } else {
+        yield from relay($depth - 1, $n, $fail);
+    }
+}
+
+function guarded(int $depth, int $n, int $fail): Generator<string, int> {
+    try {
+        yield from relay($depth, $n, $fail);
+    } finally {
+        echo "finally of guarded $depth\n";
+    }
+}
+
+function catching(int $n, int $fail): Generator<string, int> {
+    try {
+        yield from relay(3, $n, $fail);
+    } catch (RuntimeException $e) {
+        echo "relay caught: ", $e->getMessage(), "\n";
+        yield "after" => 100;
+    }
+    yield from relay(2, 2, -1);
+    yield "last" => 200;
+}
+
+function deeper(): int {
+    throw new LogicException("thrown by a call of the leaf");
+}
+
+function calling_leaf(): Generator<int> {
+    yield 1;
+    yield deeper();
+}
+
+function nested_consumer(): Generator<int> {
+    foreach (relay(4, 3, -1) as $v) {
+        yield $v * 10;
+    }
+}
+
+function tracing(): Generator<int> {
+    yield 1;
+    try {
+        throw new RuntimeException("traced");
+    } catch (RuntimeException $e) {
+        echo $e->getTraceAsString(), "\n";
+    }
+    yield 2;
+}
+
+function relay_to(Generator<int> $g, int $depth): Generator<int> {
+    if ($depth == 0) {
+        yield from $g;
+    } else {
+        yield from relay_to($g, $depth - 1);
+    }
+}
+
+// Values and keys through 40 relays.
+$sum = 0;
+$keys = "";
+foreach (relay(40, 5, -1) as $k => $v) {
+    $sum += $v;
+    $keys .= $k . " ";
+}
+echo $sum, " ", $keys, "\n";
+
+// The leaf throws: the relays' finally blocks run, innermost first.
+try {
+    foreach (guarded(5, 10, 3) as $k => $v) {
+        echo $k, " ";
+    }
+} catch (RuntimeException $e) {
+    echo "\ncaught: ", $e->getMessage(), "\n";
+}
+
+// A relay catches and goes on; another chain after it.
+foreach (catching(10, 2) as $k => $v) {
+    echo $k, "=", $v, " ";
+}
+echo "\n";
+
+// Breaking out closes the chain.
+foreach (guarded(6, 10, -1) as $k => $v) {
+    if ($v == 2) {
+        break;
+    }
+    echo $k, " ";
+}
+echo "after break\n";
+
+// An exception from a call the leaf makes.
+try {
+    foreach (relay_to(calling_leaf(), 7) as $v) {
+        echo $v, " ";
+    }
+} catch (LogicException $e) {
+    echo "\ncaught: ", $e->getMessage(), "\n";
+}
+
+// A leaf that loops over another chain.
+foreach (relay_to(nested_consumer(), 3) as $v) {
+    echo $v, " ";
+}
+echo "\n";
+
+// A trace made in the leaf lists the relays.
+foreach (relay_to(tracing(), 4) as $v) {
+    echo $v, "\n";
+}
+
+// Uncaught: the trace goes through the relays.
+foreach (relay(3, 10, 1) as $v) {
+    echo $v, "\n";
+}

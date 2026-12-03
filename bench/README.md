@@ -139,6 +139,10 @@ results for [HTTP loop property reads](results/v1.3.2-loop-property-http-windows
 [handler buffer reuse](results/v1.3.2-generator-handlers-windows-x64.json), and
 [compact unstarted generators](results/v1.3.2-new-generator-windows-x64.json).
 
+The [PHP 8.6 study (Japanese)](php86-study.ja.md) reads why the PHP 8.6 engine is fast, and measures the ideas
+taken from it for 1.3.4 (`yield from` relays without frames, builtins computed by the interpreter, constant
+folding) and those left out.
+
 ## Files
 
 `performance.py` compares two release binaries in seven alternating pairs by default. It saves the samples and

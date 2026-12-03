@@ -1,0 +1,26 @@
+<?phv
+// Relays of a `yield from` chain count against the call-depth limit (10,000
+// frames) while the generator at its end runs, as if each had its frame: a
+// recursion that fits beside the first value stops at the limit beside the
+// second.
+
+function down(int $n): int {
+    return $n == 0 ? 0 : 1 + down($n - 1);
+}
+
+function leaf(): Generator<int> {
+    yield down(100);
+    yield down(7000);
+}
+
+function relay(int $depth): Generator<int> {
+    if ($depth == 0) {
+        yield from leaf();
+    } else {
+        yield from relay($depth - 1);
+    }
+}
+
+foreach (relay(4000) as $v) {
+    echo $v, "\n";
+}

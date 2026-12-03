@@ -1,0 +1,27 @@
+<?phv
+// Builtins the interpreter computes without calling them (lengths, emptiness,
+// min/max, rounding) give the standard library's results, in a loop the JIT
+// compiles too.
+
+function scan(int $n): int {
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) {
+        $t += min($i, 7) + max($i, 3) - min(-$i, 2) + max(-5, -$i);
+    }
+    return $t;
+}
+
+$s = "héllo";
+$empty = "";
+$xs = [3, 1, 2];
+list<int> $none = [];
+$m = ["a" => 1, "b" => 2];
+$set = set([1, 2, 2, 3]);
+echo strlen($s), " ", strlen($empty), " ", $s, "\n";
+echo $xs->len(), " ", count($xs), " ", $none->isEmpty() ? "empty" : "full", " ", $xs->isEmpty() ? "empty" : "full", "\n";
+echo $m->len(), " ", $m->isEmpty() ? "empty" : "full", "\n";
+echo $set->len(), " ", $set->isEmpty() ? "empty" : "full", "\n";
+echo min(3, -4), " ", max(3, -4), " ", min(9223372036854775807, -9223372036854775807), "\n";
+echo min(1.5, 2.25), " ", max(1.5, 2.25), " ", min(-0.0, 0.0), "\n";
+echo abs(-2.5), " ", floor(2.7), " ", ceil(2.1), " ", round(2.5), " ", round(-2.5), " ", sqrt(16.0), "\n";
+echo scan(100), "\n";

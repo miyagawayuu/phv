@@ -884,6 +884,117 @@ struct GenLink {
 
 const GEN_CLOSING: u32 = u32::MAX;
 
+/// Builtins the interpreter computes itself, as PHP compiles `strlen()`,
+/// `count()` and others to their own opcodes: they take constant time,
+/// allocate nothing and cannot fail, so the call needs no argument buffer,
+/// no indirect call and no memory check (see `CHEAP_BUILTINS`). Their
+/// results are those of the standard library's functions of the same name.
+const INTRINSICS: &[&str] = &[
+    "strlen",
+    "str_is_empty",
+    "list_len",
+    "list_is_empty",
+    "map_len",
+    "map_is_empty",
+    "set_len",
+    "set_is_empty",
+    "min_int",
+    "max_int",
+    "min_float",
+    "max_float",
+    "abs_float",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+];
+
+fn intrinsic_of(name: &str) -> u8 {
+    INTRINSICS.iter().position(|n| *n == name).map_or(0, |i| i as u8 + 1)
+}
+
+/// Intrinsic `op` (see `INTRINSICS`) of the arguments `a`.
+#[inline]
+fn intrinsic(op: u8, a: &[Value]) -> Value {
+    fn s(v: &Value) -> &str {
+        match v {
+            Value::Str(s) | Value::Html(s) => s,
+            v => bad("string", v),
+        }
+    }
+    fn int(v: &Value) -> i64 {
+        match v {
+            Value::Int(i) => *i,
+            v => bad("int", v),
+        }
+    }
+    fn float(v: &Value) -> f64 {
+        match v {
+            Value::Float(f) => *f,
+            Value::Int(i) => *i as f64,
+            v => bad("float", v),
+        }
+    }
+    let len = |n: usize| Value::Int(n as i64);
+    match (op, a) {
+        (1, [x]) => len(s(x).len()),
+        (2, [x]) => Value::Bool(s(x).is_empty()),
+        (3, [Value::List(l)]) => len(l.len()),
+        (4, [Value::List(l)]) => Value::Bool(l.is_empty()),
+        (5, [Value::Map(m)]) => len(m.len()),
+        (6, [Value::Map(m)]) => Value::Bool(m.is_empty()),
+        (7, [Value::Set(t)]) => len(t.len()),
+        (8, [Value::Set(t)]) => Value::Bool(t.is_empty()),
+        (9, [x, y]) => Value::Int(int(x).min(int(y))),
+        (10, [x, y]) => Value::Int(int(x).max(int(y))),
+        (11, [x, y]) => Value::Float(float(x).min(float(y))),
+        (12, [x, y]) => Value::Float(float(x).max(float(y))),
+        (13, [x]) => Value::Float(float(x).abs()),
+        (14, [x]) => Value::Float(float(x).floor()),
+        (15, [x]) => Value::Float(float(x).ceil()),
+        (16, [x]) => Value::Float(float(x).round()),
+        (17, [x]) => Value::Float(float(x).sqrt()),
+        (_, a) => bad("intrinsic arguments", a.first().unwrap_or(&Value::Null)),
+    }
+}
+
+/// A chain of pure `yield from` relays (`root` delegating to a child, which
+/// delegates on, `depth` generators in all) above the loop in frame
+/// `leaf_frame - 1`, whose innermost generator (the leaf) runs in frame
+/// `leaf_frame` directly: as PHP resumes the innermost generator of a
+/// delegation tree, each value passes from the leaf to the loop without
+/// entering or leaving a frame per relay. A generator is iterated by one loop
+/// only (`GenInit`) and a relay runs no instruction while it forwards, so
+/// nothing sees the relays until the leaf's frame goes: when it returns or an
+/// exception leaves it, their frames and handlers are made as they would have
+/// been (`relays_back`). Traces and the depth limit count them meanwhile.
+struct VirtualRelays {
+    leaf_frame: usize,
+    root: Rc<RefCell<Object>>,
+    depth: usize,
+    /// `out.len()`, the last output's length, `guards.len()` and `flushes`
+    /// when the leaf resumed: what the relays' handlers would have recorded.
+    out_depth: usize,
+    out_len: usize,
+    guards: usize,
+    flushes: u64,
+}
+
+/// What `relay_step` finds at a relay: the child, the key and value
+/// registers and the exit of its `GenNext`, and the pc its frame shows.
+type RelayStep = (Rc<RefCell<Object>>, Reg, Reg, u32, u32);
+
+/// One relay of a `VirtualRelays` chain: its generator, function, the pc its
+/// frame shows, and the registers and exit of the `GenNext` it forwards from.
+struct Relay {
+    gen: Rc<RefCell<Object>>,
+    func: u32,
+    trace_pc: u32,
+    key: Reg,
+    val: Reg,
+    end: u32,
+}
+
 /// A closure a builtin calls once per element, from `Vm::callback`. The calls
 /// of one builtin share what `callback` checked; the closure is still a frame
 /// of the call stack during each call, so an exception it throws has the
@@ -952,6 +1063,9 @@ pub struct Vm {
     #[allow(clippy::redundant_allocation)]
     code: Rc<Arc<Program>>,
     builtins: Arc<[BuiltinFn]>,
+    /// Per builtin id: the `Intrinsic` the interpreter computes in place of
+    /// calling it (0: none).
+    intrinsics: Vec<u8>,
     regs: Vec<Value>,
     frames: Vec<Frame>,
     handlers: Vec<Handler>,
@@ -1041,7 +1155,12 @@ pub struct Vm {
     gc_pressure: isize,
     /// The generators running, innermost last (see `GenLink`).
     gen_links: Vec<GenLink>,
+    /// The `yield from` relays that have no frame while the generator they
+    /// lead to runs (see `VirtualRelays`), innermost last.
+    vchains: Vec<VirtualRelays>,
     forward_yield_from: bool,
+    /// Whether a delegation chain's relays are left without frames.
+    virtual_relays: bool,
     reuse_gen_handlers: bool,
     prune_gen_regs: bool,
     compact_new_generators: bool,
@@ -1396,6 +1515,7 @@ fn const_equal(c: &Const, v: &Value) -> bool {
 
 impl Vm {
     pub fn new(prog: Arc<Program>, builtins: Arc<[BuiltinFn]>, html_output: bool, limits: Limits) -> Vm {
+        let intrinsics = prog.builtin_names.iter().map(|n| intrinsic_of(n)).collect();
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(Instant::now().elapsed().as_nanos());
@@ -1405,6 +1525,7 @@ impl Vm {
         Vm {
             code: Rc::new(Arc::clone(&prog)),
             prog,
+            intrinsics,
             builtins,
             regs: Vec::with_capacity(256),
             frames: Vec::new(),
@@ -1446,7 +1567,9 @@ impl Vm {
             gc_visited: Cell::new(0),
             gc_pressure: limits.max_memory.map_or(isize::MAX, |m| (m / 4 * 3).min(isize::MAX as usize) as isize),
             gen_links: Vec::new(),
+            vchains: Vec::new(),
             forward_yield_from: !std::env::var_os("PHV_VM_YIELD_FROM_FORWARD").is_some_and(|v| v == "0"),
+            virtual_relays: !std::env::var_os("PHV_VM_VIRTUAL_RELAYS").is_some_and(|v| v == "0"),
             reuse_gen_handlers: !std::env::var_os("PHV_VM_REUSE_GEN_HANDLERS").is_some_and(|v| v == "0"),
             prune_gen_regs: std::env::var_os("PHV_VM_PRUNE_GEN_REGS").is_some_and(|v| v == "1"),
             compact_new_generators: std::env::var_os("PHV_VM_COMPACT_NEW_GENERATORS").is_some_and(|v| v == "1"),
@@ -2071,6 +2194,9 @@ impl Vm {
     /// and 50 outermost are kept: a deep recursion would otherwise build
     /// hundreds of MB for one exception.
     fn thrown_at(&self) -> ThrownAt {
+        if !self.vchains.is_empty() {
+            return self.thrown_at_native(&[]);
+        }
         let n = self.frames.len();
         let call = |f: &Frame| (f.func, f.pc);
         let calls: Rc<[(u32, u32)]> = if n <= 2 * TRACE_ENDS {
@@ -2085,14 +2211,40 @@ impl Vm {
     /// `thrown_at` for an exception raised in native code: `native` are the
     /// native calls above the interpreter's frames, innermost first.
     fn thrown_at_native(&self, native: &[(u32, u32)]) -> ThrownAt {
+        if !self.vchains.is_empty() {
+            let frames = self.logical_frames();
+            return Self::trimmed(
+                native.iter().copied().chain(frames.iter().rev().copied()),
+                native.len() + frames.len(),
+            );
+        }
         let n = self.frames.len() + native.len();
         let all = native.iter().copied().chain(self.frames.iter().rev().map(|f| (f.func, f.pc)));
+        Self::trimmed(all, n)
+    }
+
+    /// `n` calls, innermost first, as `ThrownAt` keeps them.
+    fn trimmed(all: impl Iterator<Item = (u32, u32)>, n: usize) -> ThrownAt {
         let calls: Rc<[(u32, u32)]> = if n <= 2 * TRACE_ENDS {
             all.collect()
         } else {
             all.enumerate().filter(|(k, _)| *k < TRACE_ENDS || *k >= n - TRACE_ENDS).map(|(_, c)| c).collect()
         };
         ThrownAt { calls, depth: n }
+    }
+
+    /// The calls on the stack, outermost first, with the frameless relays of
+    /// `vchains` where their frames would be.
+    fn logical_frames(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(self.frames.len() + self.vchains.iter().map(|c| c.depth).sum::<usize>());
+        let mut chains = self.vchains.iter().peekable();
+        for (i, f) in self.frames.iter().enumerate() {
+            while let Some(c) = chains.next_if(|c| c.leaf_frame == i) {
+                out.extend(self.relay_chain(&c.root, c.depth).iter().map(|r| (r.func, r.trace_pc)));
+            }
+            out.push((f.func, f.pc));
+        }
+        out
     }
 
     /// Calls `line` with the function, file and line of each call of `at`
@@ -2372,6 +2524,35 @@ impl Vm {
     /// Recognizes the compiler's generator foreach followed by a pure
     /// re-yield. Coercions, user loop bodies and closing paths use dispatch.
     fn forwarding_child(&self, ob: &Object, func: u32, pc: u32) -> Option<(GenLink, u32, u32)> {
+        let (child, key, val, end, trace_pc) = self.relay_step(ob, func, pc)?;
+        let child_pc = {
+            let child_state = child.try_borrow().ok()?;
+            if child_state.class != self.gen_class {
+                return None;
+            }
+            let (Value::Int(G_WAITING | G_FORWARD_WAITING), Value::Int(child_pc)) =
+                (&child_state.fields[G_STATE], &child_state.fields[G_PC])
+            else {
+                return None;
+            };
+            *child_pc as u32
+        };
+        let link = GenLink {
+            frame: self.frames.len() + 1,
+            gen: child,
+            key,
+            val,
+            end,
+            forwarding: None,
+            parent_forwarding: true,
+        };
+        Some((link, child_pc, trace_pc))
+    }
+
+    /// `forwarding_child`'s pattern, whatever state the child is in: the
+    /// child, the registers and exit of the relay's `GenNext`, and the pc its
+    /// frame shows.
+    fn relay_step(&self, ob: &Object, func: u32, pc: u32) -> Option<RelayStep> {
         let Value::Int(at) = ob.fields[G_AT] else { return None };
         let at = usize::try_from(at).ok()?;
         let code = &self.prog.funcs[func as usize].code;
@@ -2397,25 +2578,100 @@ impl Vm {
             return None;
         }
         let Value::Object(child) = ob.fields.get(G_REGS + *it as usize)? else { return None };
-        let child_state = child.try_borrow().ok()?;
-        if child_state.class != self.gen_class {
+        Some((Rc::clone(child), *key, *val, *end, next + 1))
+    }
+
+    /// The `depth` relays of a `VirtualRelays` chain from `root`, outermost
+    /// first. Nothing changed them since the chain was entered (see
+    /// `VirtualRelays`).
+    fn relay_chain(&self, root: &Rc<RefCell<Object>>, depth: usize) -> Vec<Relay> {
+        let mut out = Vec::with_capacity(depth);
+        let mut gen = Rc::clone(root);
+        for _ in 0..depth {
+            let (func, child, key, val, end, trace_pc) = {
+                let ob = gen.borrow();
+                let (Value::Int(f), Value::Int(pc)) = (&ob.fields[G_FUNC], &ob.fields[G_PC]) else {
+                    unreachable!("phv vm: a relay without its function or pc")
+                };
+                let func = *f as u32;
+                let (child, key, val, end, trace_pc) =
+                    self.relay_step(&ob, func, *pc as u32).expect("phv vm: a frameless relay changed");
+                (func, child, key, val, end, trace_pc)
+            };
+            out.push(Relay { gen, func, trace_pc, key, val, end });
+            gen = child;
+        }
+        out
+    }
+
+    /// The relays from `link.gen` that the leaf at the end of the chain can
+    /// skip: their number, and the leaf with its pc. None when the chain
+    /// has no relay or cannot be left without frames.
+    #[cold]
+    #[inline(never)]
+    fn virtual_leaf(&self, link: &GenLink, pc: u32) -> Option<(usize, Rc<RefCell<Object>>, u32)> {
+        if !self.virtual_relays
+            || !self.forward_yield_from
+            || link.end == GEN_CLOSING
+            || link.parent_forwarding
+            || self.debug.is_some()
+            || self.profile.is_some()
+        {
             return None;
         }
-        let (Value::Int(G_WAITING | G_FORWARD_WAITING), Value::Int(child_pc)) =
-            (&child_state.fields[G_STATE], &child_state.fields[G_PC])
-        else {
-            return None;
+        let mut depth = 0;
+        let mut gen = Rc::clone(&link.gen);
+        let mut pc = pc;
+        loop {
+            let next = {
+                let ob = gen.try_borrow().ok()?;
+                if !matches!(ob.fields[G_STATE], Value::Int(G_FORWARD_WAITING)) {
+                    None
+                } else {
+                    let Value::Int(f) = ob.fields[G_FUNC] else { return None };
+                    self.forwarding_child(&ob, f as u32, pc)
+                }
+            };
+            match next {
+                Some((child, child_pc, _)) => {
+                    depth += 1;
+                    gen = child.gen;
+                    pc = child_pc;
+                }
+                None => break,
+            }
+        }
+        (depth > 0).then_some((depth, gen, pc))
+    }
+
+    /// `gen_resume` for a loop's generator waiting after a delegated yield:
+    /// when it heads a chain of pure relays, the leaf at its end is entered
+    /// directly (see `VirtualRelays`).
+    #[cold]
+    #[inline(never)]
+    fn gen_resume_chain(&mut self, mut link: GenLink, pc: u32) -> Result<(), VmError> {
+        let Some((depth, leaf, leaf_pc)) = self.virtual_leaf(&link, pc) else { return self.gen_resume(link, pc) };
+        if self.frames.len() + depth >= self.limits.max_frames {
+            return Err(VmError::Fatal("maximum call stack depth exceeded".into()));
+        }
+        let root = std::mem::replace(&mut link.gen, leaf);
+        let chain = VirtualRelays {
+            leaf_frame: link.frame,
+            root,
+            depth,
+            out_depth: self.out.len(),
+            out_len: self.out.last().map_or(0, |o| o.buf.len()),
+            guards: self.guards.len(),
+            flushes: self.flushes,
         };
-        let link = GenLink {
-            frame: self.frames.len() + 1,
-            gen: Rc::clone(child),
-            key: *key,
-            val: *val,
-            end: *end,
-            forwarding: None,
-            parent_forwarding: true,
-        };
-        Some((link, *child_pc as u32, next + 1))
+        // The leaf is no relay (the walk stopped there), so it is entered
+        // in frame `leaf_frame` with its link, or not at all.
+        self.gen_resume(link, leaf_pc)?;
+        debug_assert_eq!(self.frames.len(), chain.leaf_frame + 1);
+        // The relays count against the depth limit while they have no frames.
+        self.limits.max_frames -= depth;
+        self.vchains.push(chain);
+        Ok(())
     }
 
     /// Enters a generator above its consumer. A transparent relay keeps
@@ -2544,6 +2800,37 @@ impl Vm {
         }
     }
 
+    /// `gen_restore_handlers` as of output depth `out_depth` (whose last
+    /// output was `out_len` long), `guards` guards and `flushes` flushes.
+    #[cold]
+    fn gen_restore_handlers_at(
+        &mut self,
+        fi: usize,
+        saved: &Value,
+        out_depth: usize,
+        out_len: usize,
+        guards: usize,
+        flushes: u64,
+    ) {
+        if let Value::List(hs) = saved {
+            // Its `try` blocks, as if they began where it resumes.
+            for pair in hs.chunks(2) {
+                if let [Value::Int(catch), Value::Int(exc)] = pair {
+                    self.handlers.push(Handler {
+                        frame: fi,
+                        catch_pc: *catch as u32,
+                        exc_reg: *exc as Reg,
+                        out_depth,
+                        out_len,
+                        in_guard: false,
+                        guards,
+                        flushes,
+                    });
+                }
+            }
+        }
+    }
+
     /// The child finished or an exception reached the relay. Restore the
     /// top frame before its instructions or exception register are used.
     fn gen_materialize_relay(&mut self) {
@@ -2558,6 +2845,84 @@ impl Vm {
         }
         if !self.reuse_gen_handlers {
             ob.fields[G_HANDLERS] = Value::Null;
+        }
+    }
+
+    /// The leaf of chain `c` left its frame (it returned, or an exception
+    /// left it), whose link was `leaf`: the relays get the frames, links and
+    /// handlers they would have had all along, above the loop now on top,
+    /// with their registers still in their generators (as transparent relays).
+    /// Returns the exit of the innermost relay's `GenNext`, where the leaf's
+    /// end leads.
+    #[cold]
+    #[inline(never)]
+    fn relays_back(&mut self, c: &VirtualRelays, leaf: &GenLink) -> Result<u32, VmError> {
+        let chain = self.relay_chain(&c.root, c.depth);
+        let below = self.frames.last().expect("the loop below a relay chain");
+        let mut base = below.base + self.prog.funcs[below.func as usize].num_regs as usize;
+        let total: usize = chain.iter().map(|r| self.prog.funcs[r.func as usize].num_regs as usize).sum();
+        if self.regs.len() < base + total {
+            self.grow_regs(base + total)?;
+        }
+        let (mut key, mut val, mut end) = (leaf.key, leaf.val, leaf.end);
+        for (j, r) in chain.into_iter().enumerate() {
+            let fi = self.frames.len();
+            let nregs = self.prog.funcs[r.func as usize].num_regs as usize;
+            self.regs[base..base + nregs].iter_mut().for_each(Value::clear);
+            {
+                let mut ob = r.gen.borrow_mut();
+                ob.fields[G_STATE].put(Value::Int(G_RUNNING));
+                self.gen_restore_handlers_at(fi, &ob.fields[G_HANDLERS], c.out_depth, c.out_len, c.guards, c.flushes);
+            }
+            self.frames.push(Frame { func: r.func, pc: r.trace_pc, base, ret: 0, stop: false, gen: true });
+            self.gen_links.push(GenLink {
+                frame: fi,
+                gen: r.gen,
+                key,
+                val,
+                end,
+                forwarding: Some((r.key, r.val)),
+                parent_forwarding: j > 0,
+            });
+            (key, val, end) = (r.key, r.val, r.end);
+            base += nregs;
+        }
+        Ok(end)
+    }
+
+    /// The chain whose leaf runs in frame `fi`, taken off (its relays count
+    /// as frames again).
+    fn take_vchain(&mut self, fi: usize) -> Option<VirtualRelays> {
+        if !self.vchains.last().is_some_and(|c| c.leaf_frame == fi) {
+            return None;
+        }
+        let c = self.vchains.pop().unwrap();
+        self.limits.max_frames += c.depth;
+        Some(c)
+    }
+
+    /// An exception goes to the handler on top (or out of the `exec` whose
+    /// first frame is `stop_at`): a leaf below it whose relays have no
+    /// frames leaves its frame, and the relays get theirs, so that their
+    /// handlers see the exception in turn.
+    #[cold]
+    #[inline(never)]
+    fn relays_on_throw(&mut self, stop_at: usize) -> Result<(), VmError> {
+        loop {
+            let Some(leaf_frame) = self.vchains.last().map(|c| c.leaf_frame) else { return Ok(()) };
+            let caught = self.handlers.last().filter(|h| h.frame >= stop_at).map(|h| h.frame);
+            if leaf_frame <= stop_at || caught.is_some_and(|f| f >= leaf_frame) {
+                return Ok(());
+            }
+            // The frames above the leaf go as the catch would let them go.
+            self.frames.truncate(leaf_frame + 1);
+            self.gens_left();
+            let c = self.take_vchain(leaf_frame).expect("the chain on top");
+            self.frames.pop();
+            let link = self.gen_links.pop().expect("phv vm: a generator frame without its link");
+            debug_assert_eq!(link.frame, leaf_frame);
+            self.gen_done(&link.gen);
+            self.relays_back(&c, &link)?;
         }
     }
 
@@ -2687,7 +3052,12 @@ impl Vm {
     fn gens_left(&mut self) {
         while matches!(self.gen_links.last(), Some(l) if l.frame >= self.frames.len()) {
             let link = self.gen_links.pop().unwrap();
+            // A leaf's frameless relays are left with it, as their frames would be.
+            let relays = self.take_vchain(link.frame).map(|c| self.relay_chain(&c.root, c.depth));
             self.gen_done(&link.gen);
+            for r in relays.into_iter().flatten().rev() {
+                self.gen_done(&r.gen);
+            }
         }
     }
 
@@ -3022,6 +3392,12 @@ impl Vm {
                         e.at = Some(self.thrown_at());
                         self.record_trace(&e);
                     }
+                    if !self.vchains.is_empty() {
+                        if let Err(err) = self.relays_on_throw(stop_at) {
+                            self.unwind_to(stop_at);
+                            return Err(err);
+                        }
+                    }
                     match self.handlers.last() {
                         Some(h) if h.frame >= stop_at => {
                             let h = self.handlers.pop().unwrap();
@@ -3308,9 +3684,14 @@ impl Vm {
                         drop(v);
                         let link = self.gen_links.pop().expect("phv vm: a generator frame without its link");
                         self.gen_done(&link.gen);
+                        let mut end = link.end;
+                        if let Some(c) = self.take_vchain(fi) {
+                            // The loop's frame is on top, its pc saved by `GenNext`.
+                            end = self.relays_back(&c, &link)?;
+                        }
                         self.gen_materialize_relay();
-                        if link.end != GEN_CLOSING {
-                            self.frames.last_mut().unwrap().pc = link.end;
+                        if end != GEN_CLOSING {
+                            self.frames.last_mut().unwrap().pc = end;
                         }
                         continue 'frame;
                     }
@@ -3621,6 +4002,15 @@ impl Vm {
                         call!(clo.func, *dst, *args, *argc, &clo.caps)
                     }
                     Instr::CallBuiltin { dst, id, args, argc } => {
+                        let op = self.intrinsics[*id as usize];
+                        if op != 0 {
+                            let at = base + *args as usize;
+                            let v = intrinsic(op, &self.regs[at..at + *argc as usize]);
+                            // Moved out, as for a call.
+                            self.regs[at..at + *argc as usize].iter_mut().for_each(Value::clear);
+                            reg!(*dst) = v;
+                            continue;
+                        }
                         let mut buf = std::mem::take(&mut self.argbuf);
                         buf.clear();
                         for i in 0..*argc as usize {
@@ -3992,7 +4382,11 @@ impl Vm {
                                     forwarding: None,
                                     parent_forwarding: false,
                                 };
-                                tri!(self.gen_resume(link, at));
+                                if state == G_FORWARD_WAITING && self.virtual_relays {
+                                    tri!(self.gen_resume_chain(link, at));
+                                } else {
+                                    tri!(self.gen_resume(link, at));
+                                }
                                 continue 'frame;
                             }
                             _ => {
@@ -4087,6 +4481,10 @@ impl Vm {
                             link.gen.borrow_mut().fields[G_STATE] = Value::Int(G_FORWARD_WAITING);
                         }
                         self.frames.pop();
+                        // A leaf's value goes straight to the loop past its frameless relays.
+                        if self.vchains.last().is_some_and(|c| c.leaf_frame == fi) {
+                            self.take_vchain(fi);
+                        }
                         let link = if link.parent_forwarding { self.gen_forward_value(link, &k, &v) } else { link };
                         let consumer = self.frames.last().unwrap().base;
                         if link.key != NO_REG {

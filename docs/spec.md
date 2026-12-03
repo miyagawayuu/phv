@@ -3626,6 +3626,12 @@ Planned, in this order. Each release is audited before it is published, as befor
   check, the time limit on the way back out of a recursion and in straight-line code, shared rate limits, appends,
   Windows file access relative to directory handles, MySQL transactions, and limits in `phv fmt`, the type
   checker and the language server.
+- **1.3.4** (in progress): what fits PHV of the PHP 8.6 engine's speed ([study, Japanese](../bench/php86-study.ja.md)).
+  The relays of a `yield from` chain get no frames while the generator at its end runs (they get them when it returns
+  or an exception leaves it, and traces and the depth limit count them meanwhile, so programs see no difference). The
+  interpreter computes builtins that take constant time (`strlen()`, `count()`, `min()`, `floor()` ...) without
+  calling them, the JIT compiles `min()` and `max()` of ints, and the compiler folds expressions of constants that
+  cannot fail.
 
 Some features are left out on purpose, because they work against the design principles (§1): `eval`, variable
 variables, static properties and global variables, references (`&$x`), truthiness, `===`, `@`, `goto`, magic

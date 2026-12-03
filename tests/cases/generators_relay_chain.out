@@ -1,0 +1,25 @@
+10 k0 k1 k2 k3 k4 
+k0 k1 k2 finally of guarded 5
+
+caught: leaf failed at 3
+k0=0 k1=1 relay caught: leaf failed at 2
+after=100 k0=0 k1=1 last=200 
+k0 k1 finally of guarded 6
+after break
+1 
+caught: thrown by a call of the leaf
+0 10 20 
+1
+at tracing (generators_relay_chain.phv:62)
+at relay_to (generators_relay_chain.phv:71)
+at relay_to (generators_relay_chain.phv:73)
+at relay_to (generators_relay_chain.phv:73)
+at relay_to (generators_relay_chain.phv:73)
+at relay_to (generators_relay_chain.phv:73)
+at {main} (generators_relay_chain.phv:126)
+2
+0
+
+--- runtime error ---
+Uncaught RuntimeException: leaf failed at 1
+  at {main} (generators_relay_chain.phv:132)
