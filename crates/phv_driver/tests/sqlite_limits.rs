@@ -208,7 +208,10 @@ $a->execute(sql"INSERT INTO t VALUES (1)");
     let start = std::time::Instant::now();
     let (out, _) = run_site_for("busy_wait", &src, 1 << 30, std::time::Duration::from_secs(1));
     let took = start.elapsed();
-    assert!(out.contains("time limit was reached"), "{out}");
+    // A slow runner's start-up can spend the second before the write waits:
+    // then the script's own check stops it, which is as good.
+    assert!(out.contains("time limit was reached") || out.contains("maximum execution time"), "{out}");
+    assert!(!out.contains("wrote"), "{out}");
     // Well before the 5 seconds a lock is waited for (a slow runner's start-up counts too).
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     // Without a time limit nearer than that, a write waits 5 seconds for the lock.
