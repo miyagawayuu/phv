@@ -34,18 +34,17 @@ use std::time::{Duration, Instant};
 /// sorted sets under the site's prefix (KEYS[2]) hold the key's digest: `exp`
 /// by when its hash expires (all of them: its size is the count), and `open`
 /// (not at its limit) by when its window got its first hit, or `full` (at
-/// its limit) by when it reached it, both in microseconds. A
-/// new key that finds the site at its bound takes the place of the key that
-/// has gone longest without reaching its limit. A key at its limit is never
-/// given up before its hash expires: when every key of the site is at its
-/// limit the script counts nothing and answers -1, and the caller counts the
-/// hit in this process's own table (`ratelimit::hit`), which is bounded and
-/// refuses no key, until the site has room again (found by the re-attack of
-/// the 21st assessment's fixes: the newest limited key went, so a visitor
-/// who had filled the site with limited keys reached the limit on a key,
-/// sent one hit with a fresh key and had the limit back: 205 guesses in 247
-/// requests against 5 a day; refusing the new key instead would lock every
-/// new visitor out for the window). Entries whose hash has expired are
+/// its limit) by when it reached it, both in microseconds. No key is given
+/// up before its hash expires: a new key that finds the site at its bound is
+/// not counted here, the script answers -1, and the caller counts the hit in
+/// this process's own table (`ratelimit::hit`), which is bounded and refuses
+/// no key, until the site has room again. Giving up a key lifts its count:
+/// the newest limited key (found by the re-attack of the 21st assessment's
+/// fixes: 205 guesses in 247 requests against 5 a day), or the oldest key
+/// not at its limit (found by the 22nd assessment, G-2: four guesses, one
+/// request with a fresh key, four more; a 4-digit PIN in 10,000 guesses).
+/// Refusing the new key instead would lock every new visitor out for the
+/// window. Entries whose hash has expired are
 /// dropped a few per hit; one whose hash still lives (a 1.3.2 server
 /// extended it) is kept with its new expiry. Keys only 1.3.2 servers wrote
 /// are not in the sets: they are counted on in their hash, and join the sets
@@ -83,14 +82,6 @@ for _, x in ipairs(redis.call('ZRANGEBYSCORE', exp, '-inf', now, 'LIMIT', 0, 16)
 end
 local room = true
 if not redis.call('ZSCORE', exp, id) then
-  local tries = 0
-  while redis.call('ZCARD', exp) >= cap and tries < 8 do
-    local v = redis.call('ZRANGE', open, 0, 0)[1]
-    if not v then break end
-    redis.call('DEL', 'phv:ratelimit:' .. v)
-    forget(v)
-    tries = tries + 1
-  end
   if redis.call('ZCARD', exp) >= cap then
     -- No key may go. A hash a 1.3.2 server wrote is counted on, outside the sets.
     if redis.call('EXISTS', k) == 0 then return {-1, left} end
@@ -672,13 +663,15 @@ mod tests {
         assert_eq!(raw(&spec, &["EXISTS", &rkey]), "0");
     }
 
-    /// A site's keys are bounded: a new key that finds the site at its bound
-    /// takes the place of the oldest key that is not at its limit; when every
-    /// key is at its limit none goes, and the new key is counted in the
+    /// A site's keys are bounded, and none is given up before its hash
+    /// expires: a new key that finds the site at its bound is counted in the
     /// process (found by the 21st assessment: each key lived for its window,
-    /// up to a day, and a visitor added 20,507 in 100 seconds).
+    /// up to a day, and a visitor added 20,507 in 100 seconds; and by the
+    /// 22nd, G-2: a new key took the place of the oldest key not at its limit,
+    /// so four guesses and one request with a fresh key lifted a count of
+    /// four of five).
     #[test]
-    fn the_shared_store_keeps_within_its_bound_and_keeps_limited_keys() {
+    fn the_shared_store_keeps_within_its_bound_and_keeps_every_key() {
         let Some(spec) = test_redis() else { return };
         let window = Duration::from_secs(3600);
         let run = crate::random_hex(6);
@@ -687,28 +680,32 @@ mod tests {
         let hit = |name: &str, max: u32| redis_hit_within(&spec, &key(name).2, max, window, soon(), 10).unwrap().0;
         let exists = |name: &str| int(raw(&spec, &["EXISTS", &key(name).0])) == 1;
         let count = |set: &str| int(raw(&spec, &["ZCARD", &format!("{p}{set}")]));
-        // A limit reached before the flood.
+        let _table = crate::ratelimit::serial_for_tests();
+        // A limit reached before the flood, and a count one short of its limit.
         assert!(hit("victim", 1));
         assert!(!hit("victim", 1));
+        for _ in 0..4 {
+            assert!(hit("guessed", 5));
+        }
         for i in 0..40 {
             assert!(hit(&format!("flood{i}"), 5));
             assert!(count("exp") <= 10, "{} keys after {i}", count("exp"));
         }
         assert_eq!((count("exp"), count("open"), count("full")), (10, 9, 1));
         assert!(exists("victim") && !hit("victim", 1), "the limited key was dropped");
-        assert!(!exists("flood0") && exists("flood39"), "the oldest keys go first");
-        let hashes = (0..40).filter(|i| exists(&format!("flood{i}"))).count();
-        assert_eq!(hashes, 9, "a key dropped from the sets keeps no hash");
-        // Limited keys take the places of the keys that are not at their limit.
-        for i in 0..9 {
-            assert!(hit(&format!("limited{i}"), 1));
+        assert!(exists("guessed") && hit("guessed", 5), "the fifth guess");
+        assert!(!hit("guessed", 5), "a count one short of its limit was dropped by the flood");
+        assert!(exists("flood0") && exists("flood7") && !exists("flood8"), "the first keys stay");
+        // The rest were counted in the process.
+        assert!(!hit("flood30", 1), "a key counted in the process");
+        let limited: Vec<String> = (0..9).map(|i| format!("limited{i}")).collect();
+        for k in &limited {
+            assert!(hit(k, 1));
         }
-        assert_eq!((count("exp"), count("open"), count("full")), (10, 0, 10));
-        // Every key is at its limit now: none is given up for a new one, and
-        // the new one is counted all the same, in this process (found by the
-        // re-attack of the fixes: the newest limited key went, so a limit
-        // just reached was lifted by one hit with a fresh key).
-        let _table = crate::ratelimit::serial_for_tests();
+        assert_eq!(count("exp"), 10);
+        // The new ones are counted all the same, in this process (found by
+        // the re-attack of the fixes: the newest limited key went, so a
+        // limit just reached was lifted by one hit with a fresh key).
         assert!(hit("target", 1), "a new key is refused when the site is full");
         assert!(!hit("target", 1), "a new key is not counted when the site is full");
         for i in 0..40 {
@@ -716,11 +713,12 @@ mod tests {
             assert!(!hit(&format!("fresh{i}"), 1));
         }
         assert!(!hit("target", 1), "a limit reached in a full site was lifted by new keys");
-        assert_eq!((count("exp"), count("open"), count("full")), (10, 0, 10));
+        assert_eq!((count("exp"), count("open"), count("full")), (10, 8, 2));
         assert!(!exists("target") && !exists("fresh0"), "counted in the process, not on the server");
         assert!(exists("victim") && !hit("victim", 1));
-        for i in 0..9 {
-            assert!(exists(&format!("limited{i}")) && !hit(&format!("limited{i}"), 1), "limited{i} was given up");
+        assert!(exists("guessed") && !hit("guessed", 5));
+        for k in &limited {
+            assert!(!exists(k) && !hit(k, 1), "{k} was given up");
         }
         // A hash a 1.3.2 server wrote is counted on where it is, outside the sets.
         let old = key("old");
@@ -735,21 +733,21 @@ mod tests {
         assert!(hit("target", 1));
         redis_reset(&spec, &key("target").2, soon()).unwrap();
         // A key that is counted already needs no room.
-        assert!(!hit("limited0", 1));
+        assert!(!hit("guessed", 5));
         assert_eq!(count("exp"), 10);
         // A reset takes the key out of the sets.
         redis_reset(&spec, &key("victim").2, soon()).unwrap();
-        assert_eq!((count("exp"), count("full"), exists("victim")), (9, 9, false));
+        assert_eq!((count("exp"), count("full"), exists("victim")), (9, 1, false));
         // An entry whose hash is gone is forgotten; one whose hash lives on is kept.
-        let (gone, kept) = (key("limited1"), key("limited2"));
+        let (gone, kept) = (key("flood1"), key("flood2"));
         let digest = |k: &str| k.trim_start_matches(RATE_KEY).to_string();
         raw(&spec, &["DEL", &gone.0]);
         for k in [&gone.0, &kept.0] {
             raw(&spec, &["ZADD", &format!("{p}exp"), "1", &digest(k)]);
         }
-        hit("limited0", 1);
+        hit("guessed", 5);
         assert_eq!(count("exp"), 8);
-        assert_eq!(raw(&spec, &["ZSCORE", &format!("{p}full"), &digest(&gone.0)]), "nil");
+        assert_eq!(raw(&spec, &["ZSCORE", &format!("{p}open"), &digest(&gone.0)]), "nil");
         assert!(int(raw(&spec, &["ZRANK", &format!("{p}exp"), &digest(&kept.0)])) >= 0);
         for set in ["exp", "open", "full"] {
             for id in list(&spec, &["ZRANGE", &format!("{p}{set}"), "0", "-1"]) {

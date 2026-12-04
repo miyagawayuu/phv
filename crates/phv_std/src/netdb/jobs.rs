@@ -339,13 +339,46 @@ pub(super) fn job_redis(
 // In Redis, `bytes` is the size of the payloads of the waiting and running
 // jobs, and `kept` the keys of jobs that ended, by when they ended.
 
+/// `adjust(p, d)`, put before each script that changes `bytes`: adds `d` and
+/// returns the new count; a count that is not a number (or not a string) is
+/// counted again from the waiting and running jobs as they are when it is
+/// called, which already holds the change (found by the re-attack of the
+/// 22nd assessment's fixes: a `bytes` that was not a number made every
+/// `enqueue()` of the site fail for good, as G-1 did the runner).
+macro_rules! redis_job_bytes {
+    () => {
+        r#"
+local function adjust(p, d)
+  local k = p .. 'bytes'
+  local t = redis.call('TYPE', k)['ok']
+  if t == 'none' then return redis.call('INCRBY', k, d) end
+  if t == 'string' then
+    local v = redis.call('GET', k)
+    if #v <= 15 and string.match(v, '^%-?%d+$') then return redis.call('INCRBY', k, d) end
+  end
+  local n = 0
+  for _, s in ipairs({'due', 'running'}) do
+    for _, id in ipairs(redis.call('ZRANGE', p .. s, 0, -1)) do
+      local j = p .. 'job:' .. id
+      if redis.call('TYPE', j)['ok'] == 'hash' then n = n + redis.call('HSTRLEN', j, 'payload') end
+    end
+  end
+  redis.call('DEL', k)
+  redis.call('SET', k, n)
+  return n
+end
+"#
+    };
+}
+
 /// ARGV: id, name, payload, run_at, uniq ("" for none), cap, now, cap of bytes.
 /// 1 added, 0 the key is taken, -1 the queue is full.
-pub(super) static REDIS_JOB_ADD: LuaScript = LuaScript::new(
+pub(super) static REDIS_JOB_ADD: LuaScript = LuaScript::new(concat!(
+    redis_job_bytes!(),
     r#"
 local p = KEYS[1]
 if ARGV[5] ~= '' and redis.call('SET', p .. 'key:' .. ARGV[5], ARGV[1], 'NX') == false then return 0 end
-local bytes = math.max(tonumber(redis.call('GET', p .. 'bytes') or '0'), 0)
+local bytes = math.max(adjust(p, 0), 0)
 if redis.call('ZCARD', p .. 'due') + redis.call('ZCARD', p .. 'running') >= tonumber(ARGV[6])
   or bytes + #ARGV[3] > tonumber(ARGV[8]) then
   if ARGV[5] ~= '' then redis.call('DEL', p .. 'key:' .. ARGV[5]) end
@@ -355,18 +388,24 @@ redis.call('HSET', p .. 'job:' .. ARGV[1], 'name', ARGV[2], 'payload', ARGV[3], 
 redis.call('ZADD', p .. 'due', ARGV[4], ARGV[1])
 redis.call('SET', p .. 'bytes', bytes + #ARGV[3])
 return 1
-"#,
-);
+"#
+));
 
 /// ARGV: now, lease_until, token, the largest payload sent. The job taken:
 /// {id, name, payload, attempts, bytes of the payload, bytes of the name}, or
 /// nil. Nothing longer than PHV writes is sent, so no job can make the reply
 /// too large to read: a payload over ARGV[4] and a name over 64 bytes are
 /// left out (their places hold an empty string), and an entry whose id is
-/// over 64 bytes is removed, with {nil, nil, '', 0, 0, 0, bytes of the id}
+/// over 64 bytes is removed, with {nil, nil, '', 0, 0, 0, bytes of the id, 0}
 /// (found by the re-attack of the 21st assessment's fixes: a name of 33 MB
-/// stalled the jobs as a payload had).
-pub(super) static REDIS_JOB_TAKE: LuaScript = LuaScript::new(
+/// stalled the jobs as a payload had). So is a damaged entry, checked before
+/// it is leased, with 1 last: a key that is not a hash, or `attempts` that is
+/// not a number (found by the 22nd assessment, G-1: HINCRBY failed after the
+/// entry was leased, and every lease took it again, for ever; nothing after
+/// it ran). An id whose job is gone answers with 2 last, so the runner takes
+/// the next one at once (it waited a second for each).
+pub(super) static REDIS_JOB_TAKE: LuaScript = LuaScript::new(concat!(
+    redis_job_bytes!(),
     r#"
 local p = KEYS[1]
 local id = redis.call('ZRANGEBYSCORE', p .. 'running', '-inf', '(' .. ARGV[1], 'LIMIT', 0, 1)[1]
@@ -380,9 +419,22 @@ end
 local k = p .. 'job:' .. id
 if #id > 64 then
   redis.call('DEL', k)
-  return {false, false, '', 0, 0, 0, #id}
+  return {false, false, '', 0, 0, 0, #id, 0}
 end
-if redis.call('EXISTS', k) == 0 then return false end
+if redis.call('EXISTS', k) == 0 then return {false, false, '', 0, 0, 0, #id, 2} end
+local a = false
+if redis.call('TYPE', k)['ok'] == 'hash' then a = redis.call('HGET', k, 'attempts') or '0' end
+if not a or #a > 9 or not string.match(a, '^%d+$') then
+  if a then
+    adjust(p, -redis.call('HSTRLEN', k, 'payload'))
+    local u = redis.call('HGET', k, 'uniq')
+    if u and u ~= '' and #u <= 200 and redis.call('GET', p .. 'key:' .. u) == id then
+      redis.call('DEL', p .. 'key:' .. u)
+    end
+  end
+  redis.call('DEL', k)
+  return {false, false, '', 0, 0, 0, #id, 1}
+end
 redis.call('ZADD', p .. 'running', ARGV[2], id)
 local n = redis.call('HINCRBY', k, 'attempts', 1)
 redis.call('HSET', k, 'lease', ARGV[3])
@@ -391,12 +443,13 @@ local name = ''
 if named <= 64 then name = redis.call('HGET', k, 'name') end
 if size > tonumber(ARGV[4]) then return {id, name, '', n, size, named} end
 return {id, name, redis.call('HGET', k, 'payload'), n, size, named}
-"#,
-);
+"#
+));
 
 /// ARGV: id, token, "done" | "retry" | "dead", time, error, most jobs given
 /// up kept, most keys of ended jobs kept.
-pub(super) static REDIS_JOB_END: LuaScript = LuaScript::new(
+pub(super) static REDIS_JOB_END: LuaScript = LuaScript::new(concat!(
+    redis_job_bytes!(),
     r#"
 local p = KEYS[1]
 local k = p .. 'job:' .. ARGV[1]
@@ -405,7 +458,7 @@ redis.call('ZREM', p .. 'running', ARGV[1])
 redis.call('HDEL', k, 'lease')
 local uniq = redis.call('HGET', k, 'uniq')
 if ARGV[3] ~= 'retry' then
-  redis.call('DECRBY', p .. 'bytes', redis.call('HSTRLEN', k, 'payload'))
+  adjust(p, -redis.call('HSTRLEN', k, 'payload'))
 end
 if ARGV[3] == 'done' then
   redis.call('DEL', k)
@@ -438,13 +491,14 @@ else
   end
 end
 return 1
-"#,
-);
+"#
+));
 
 /// ARGV: before (jobs given up before it are removed), kept before (keys of
 /// ended jobs, which Redis expires itself, are forgotten). The byte count is
 /// set right when no job waits or runs (jobs added before 1.1.1 were not counted).
-pub(super) static REDIS_JOB_SWEEP: LuaScript = LuaScript::new(
+pub(super) static REDIS_JOB_SWEEP: LuaScript = LuaScript::new(concat!(
+    redis_job_bytes!(),
     r#"
 local p = KEYS[1]
 local old = redis.call('ZRANGEBYSCORE', p .. 'dead', '-inf', ARGV[1], 'LIMIT', 0, 1000)
@@ -456,12 +510,12 @@ for _, id in ipairs(old) do
 end
 redis.call('ZREMRANGEBYSCORE', p .. 'kept', '-inf', ARGV[2])
 if redis.call('ZCARD', p .. 'due') + redis.call('ZCARD', p .. 'running') == 0
-  or tonumber(redis.call('GET', p .. 'bytes') or '0') < 0 then
+  or adjust(p, 0) < 0 then
   redis.call('SET', p .. 'bytes', 0)
 end
 return #old
-"#,
-);
+"#
+));
 
 /// ARGV: "all" | "failed". Flat list: id, name, state, attempts, at, error, ...
 /// (of an id or a name the first 64 bytes, of an error the first 4,000: what
@@ -486,14 +540,15 @@ return out
 );
 
 /// ARGV: id, now. 1 if a job given up was put back.
-pub(super) static REDIS_JOB_REQUEUE: LuaScript = LuaScript::new(
+pub(super) static REDIS_JOB_REQUEUE: LuaScript = LuaScript::new(concat!(
+    redis_job_bytes!(),
     r#"
 local p = KEYS[1]
 if redis.call('ZREM', p .. 'dead', ARGV[1]) == 0 then return 0 end
 redis.call('HSET', p .. 'job:' .. ARGV[1], 'attempts', 0)
 redis.call('HDEL', p .. 'job:' .. ARGV[1], 'error')
 redis.call('ZADD', p .. 'due', ARGV[2], ARGV[1])
-redis.call('INCRBY', p .. 'bytes', redis.call('HSTRLEN', p .. 'job:' .. ARGV[1], 'payload'))
+adjust(p, redis.call('HSTRLEN', p .. 'job:' .. ARGV[1], 'payload'))
 return 1
-"#,
-);
+"#
+));

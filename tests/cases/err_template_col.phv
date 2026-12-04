@@ -1,0 +1,16 @@
+<?phv
+// A `<col>` at the start of a `<template>` makes browsers ignore the start
+// tags after it, a `<textarea>`'s too, whose text the template that made the
+// `Html` was checked as: `</template><svg>` there opens SVG, whose script
+// hides its end tag in a CDATA section, and the value after it runs with the
+// nonce (found by the 22nd assessment, E-1). A template refuses such a
+// `<col>` when it is compiled; `Html` holding a `<col>`, inserted at the start
+// of a `<template>`, stops the page when it is inserted. Other `Html` there
+// is fine, and so is a `<col>` after another element.
+$v = "\ndocument.documentElement.dataset.pwned=1//";
+?>
+<template><?= raw("<p>ok</p>") ?></template>
+<?= render("views/template_body.phv.html", body: raw("<p>x</p>")) ?>
+<template><p>a</p><?= raw("<col>") ?></template>
+<?= render("views/template_body.phv.html", body: render("views/template_col_body.phv.html", v: $v)) ?>
+not reached

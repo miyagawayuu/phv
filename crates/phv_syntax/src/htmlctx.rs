@@ -259,6 +259,15 @@ fn starts_element_with(name: &str, flag: Flags) -> bool {
 /// The most elements followed inside SVG or MathML (see `HtmlTracker::open`).
 const MAX_OPEN: usize = 4096;
 
+/// The most `<template>` elements open at once (blocks copy the tracker).
+const MAX_TEMPLATES: usize = 256;
+
+/// The start tags that leave a `<template>` in the "in template" insertion
+/// mode (WHATWG 13.2.6.4.18: processed by the "in head" rules). Any other
+/// start tag moves it to another mode for good.
+const IN_TEMPLATE_HEAD: &[&str] =
+    &["base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"];
+
 // ---------------------------------------------------------------------------
 // 2. Attributes and URLs
 // ---------------------------------------------------------------------------
@@ -629,6 +638,9 @@ enum Then {
     Escape(u8),
     /// The raw-text element's end tag: into it.
     CloseRaw,
+    /// `CloseRaw` where an XML parser reads a comment on (`<!--` before it
+    /// in the script, with no `-->`).
+    CloseRawInComment,
     /// Markup in a foreign raw-text element (`ForeignCdata`).
     ForeignMarkup,
     /// A `]` in a CDATA section.
@@ -809,6 +821,10 @@ const RULES: &[(Ctx, &[Rule])] = &[
             Rule { on: On::RestStartsEndTag, when: &[], then: Then::Carry, read: Rest },
             // In the double escaped state, `</script>` returns to the escaped state.
             Rule { on: On::EndTag, when: &[When::Script, When::Escape(2)], then: Then::Escape(1), read: Match },
+            // In a `<!--` not yet closed by `-->`, `</script>` ends the
+            // script for HTML, and not for XML (a page served as XHTML or
+            // SVG): refused (found by the 22nd assessment, E-2).
+            Rule { on: On::EndTag, when: &[When::Script, When::Escape(1)], then: Then::CloseRawInComment, read: Match },
             Rule { on: On::EndTag, when: &[], then: Then::CloseRaw, read: Match },
             // In SVG and MathML a script's text is markup: a tag, comment, CDATA
             // section or bogus comment can hide its end tag from browsers but not from
@@ -1657,6 +1673,15 @@ pub struct HtmlTracker {
     /// Depth of `<noscript>` (outside foreign content). Browsers with scripting
     /// on read its content as raw text, up to the first `</noscript`.
     noscript: u32,
+    /// The open HTML `<template>` elements, innermost last: whether each is
+    /// still in the "in template" insertion mode, where nothing but text and
+    /// the elements of a head (`IN_TEMPLATE_HEAD`) has been written. There, a
+    /// `<col>` puts browsers in the "in column group" mode for the rest of
+    /// the template, which ignores every start tag (`<textarea>`, `<title>`...)
+    /// and all text: what this tracker reads as raw text is markup to them
+    /// (found by the 22nd assessment, E-1: `</template><svg>` in a textarea
+    /// opened SVG whose `<script>` hid its end tag in a CDATA section).
+    templates: Vec<bool>,
     /// A value was inserted into a comment and the literal text after it is
     /// at most the start of `COMMENT_ENDS_AFTER_VALUE` (bits of
     /// `COMMENT_END_STARTS`; 0 for none): the value may end with `-`, `--` or
@@ -1733,6 +1758,7 @@ impl Default for HtmlTracker {
             carry: String::new(),
             tail: String::new(),
             noscript: 0,
+            templates: Vec::new(),
             after_comment_value: 0,
             loop_head: 0,
             head_ends_comment: false,
@@ -1831,6 +1857,9 @@ impl HtmlTracker {
             // Inside `<select>`, older browsers ignore raw-text elements that
             // inserted `Html` may hold (R19-26; found by the 1.2.1 audit).
             State::Text if self.select => EchoContext::SelectText,
+            // In a `<template>` still in "in template": inserted `Html` may
+            // hold no `<col>` (see `templates`).
+            State::Text if self.templates.last() == Some(&true) => EchoContext::TemplateText,
             State::Text => EchoContext::Text,
             State::Raw { flags, js, .. } if flags & SCRIPT != 0 => {
                 if js.in_code() {
@@ -1961,6 +1990,14 @@ impl HtmlTracker {
             && self.open == other.open
             && self.select == other.select
             && self.noscript == other.noscript
+            // The same templates, none still in "in template" here unless it
+            // is there: where the jump lands is read as that place. A template
+            // closed and opened again is in it once more (found by the
+            // re-attack of the 22nd assessment's fixes: `</template><template>`
+            // and a `break` left the loop with a fresh template, and the
+            // `<col>` after the loop was allowed).
+            && self.templates.len() == other.templates.len()
+            && self.templates.iter().zip(&other.templates).all(|(here, there)| !*here || *there)
             && self.carry == other.carry
             && (!self.in_tag()
                 || self.attrs == other.attrs
@@ -1991,8 +2028,11 @@ impl HtmlTracker {
     /// them into another context (inside a `<select>`, older browsers read a
     /// `<title>` or `<style>` that follows as markup; found by the 1.2.1
     /// audit).
+    /// Nor inside a `<template>`, whose insertion mode `Html` joined after it
+    /// would be read in, or a `<noscript>`, which hides what follows from
+    /// browsers with scripting on (the 22nd assessment, E-1 and E-3).
     pub fn at_top_level(&self) -> bool {
-        self.between_elements() && !self.select
+        self.between_elements() && !self.select && self.templates.is_empty() && self.noscript == 0
     }
 
     /// `at_top_level` but for an open `<select>`.
@@ -2007,7 +2047,7 @@ impl HtmlTracker {
 
     /// Only a `<select>` keeps the output from the top level (for the message).
     pub fn only_select_open(&self) -> bool {
-        self.select && self.between_elements()
+        self.select && self.between_elements() && self.templates.is_empty() && self.noscript == 0
     }
 
     /// Inside SVG or MathML (see `open`).
@@ -2123,7 +2163,12 @@ impl HtmlTracker {
             && self.open == entry.open
             && self.select == entry.select
             && self.noscript == entry.noscript
+            && self.templates.len() == entry.templates.len()
             && self.carry == entry.carry;
+        // A `<template>` may still be in "in template" if it is on either way.
+        for (t, e) in self.templates.iter_mut().zip(&entry.templates) {
+            *t |= *e;
+        }
         // A value may or may not be the last thing written before what
         // follows, and the block may have written nothing at the start of a loop.
         self.after_comment_value |= entry.after_comment_value;
@@ -2228,6 +2273,38 @@ impl HtmlTracker {
                         .to_string(),
                 ),
             ));
+        }
+        //    `<template>` (HTML, also in an integration point): a `<col>` while
+        //    it is in "in template" (see `templates`). Browsers ignore `/>` on
+        //    HTML elements: `<template/>` opens one.
+        if html_element {
+            if is(TEMPLATE) {
+                if closing {
+                    self.templates.pop();
+                } else if self.templates.len() >= MAX_TEMPLATES {
+                    self.found.push((
+                        self.here,
+                        InlineCode::ParsedTwoWays(format!("more than {MAX_TEMPLATES} `<template>` elements open")),
+                    ));
+                } else {
+                    self.templates.push(true);
+                }
+            } else if !closing && self.templates.last() == Some(&true) {
+                if tag == "col" {
+                    self.found.push((
+                        self.here,
+                        InlineCode::ParsedTwoWays(
+                            "`<col>` at the start of a `<template>`: browsers then ignore every start tag in it but \
+                             `<col>` and `<template>`, also that of a `<textarea>`, `<title>` or `<script>`, whose \
+                             text they read as markup where it is checked as text; put the `<col>` in a \
+                             `<colgroup>`"
+                                .to_string(),
+                        ),
+                    ));
+                } else if !IN_TEMPLATE_HEAD.contains(&tag.as_str()) {
+                    *self.templates.last_mut().expect("checked") = false;
+                }
+            }
         }
         //    The `<noscript>` depth, outside foreign content. Browsers ignore `/>`
         //    on HTML elements: `<noscript/>` opens one.
@@ -2671,7 +2748,17 @@ impl HtmlTracker {
                     *escape = n;
                 }
             }
-            Then::CloseRaw => {
+            Then::CloseRaw | Then::CloseRawInComment => {
+                if matches!(then, Then::CloseRawInComment) {
+                    self.found.push((
+                        offset,
+                        InlineCode::ParsedTwoWays(
+                            "`</script>` after a `<!--` with no `-->` in the script: it ends the script in HTML \
+                             but not in XHTML or SVG, where the comment goes on; close the comment first"
+                                .into(),
+                        ),
+                    ));
+                }
                 if let State::Raw { tag, .. } = std::mem::replace(&mut self.state, State::Text) {
                     self.state = State::Tag { name: tag, closing: true, slash: false };
                 }
@@ -3098,6 +3185,116 @@ mod tests {
         assert!(refused("<frameset><textarea><frame src=\""));
         assert!(refused("<html><head></head><FRAMESET cols=\"50%,50%\">"));
         assert!(!refused("<p>frameset</p></frameset><frame-set>"));
+    }
+
+    /// Found by the 22nd assessment (E-1): a `<col>` at the start of a
+    /// `<template>` puts browsers in the "in column group" mode, which
+    /// ignores the start tag of a `<textarea>`: `</template><svg>` in what
+    /// was checked as its text opened SVG, whose `<script>` hid its end tag
+    /// in a CDATA section, and a value after it ran with the nonce.
+    #[test]
+    fn col_at_the_start_of_a_template_is_refused() {
+        let refused =
+            |html: &str| found(html).iter().any(|c| matches!(c, InlineCode::ParsedTwoWays(m) if m.contains("`<col>`")));
+        for html in [
+            "<template><col><textarea></template><svg></textarea><script>//<![CDATA[</script>",
+            "<template>text<col>",
+            "<template><link rel=\"x\"><meta name=\"a\"><style>a{}</style><title>t</title><COL span=2>",
+            "<table><colgroup><template><col>",
+            "<template><template></template><col>",
+            "<template><template><col>",
+            "<svg><foreignObject><template><col>",
+            "<template/><col>",
+        ] {
+            assert!(refused(html), "{html}");
+        }
+        // After any other element the template is in another mode, where a
+        // `<col>` is not one; and a `<col>` outside a template is the table's.
+        for html in [
+            "<template><div></div><col></template>",
+            "<template><colgroup><col></colgroup></template>",
+            "<template><table><colgroup><col></colgroup></table></template>",
+            "<table><colgroup><col><col></colgroup></table>",
+            "<template><p>x</p></template><col>",
+            "<template><colgroup></template><template><tr></tr></template>",
+        ] {
+            assert!(!refused(html), "{html}");
+        }
+        // A value inserted where a `<col>` would do that is `TemplateText`
+        // (`Html` there is checked at run time); after another element, text.
+        assert_eq!(ctx("<template>"), EchoContext::TemplateText);
+        assert_eq!(ctx("<template><title>t</title>"), EchoContext::TemplateText);
+        assert_eq!(ctx("<template><div>"), EchoContext::Text);
+        assert_eq!(ctx("<template><template></template><p>"), EchoContext::Text);
+        assert_eq!(ctx("<template></template>"), EchoContext::Text);
+        // A block may not leave a template open, and may leave it in either mode.
+        let mut t = HtmlTracker::default();
+        t.feed("<template>");
+        let entry = t.clone();
+        t.feed("<div></div>");
+        assert!(t.end_block(&entry));
+        t.feed("<col>");
+        assert!(t.take_inline_code().iter().any(|(_, c)| matches!(c, InlineCode::ParsedTwoWays(_))));
+        let entry = t.clone();
+        t.feed("<template>");
+        assert!(!t.end_block(&entry));
+        // A jump may not land where the template it leaves in "in template"
+        // is past it (the re-attack: `</template><template>` and `break`).
+        let mut t = HtmlTracker::default();
+        t.feed("<template><p>");
+        let landing = t.clone();
+        t.feed("</template><template>");
+        assert!(!t.same_place(&landing));
+        t.feed("<p>");
+        assert!(t.same_place(&landing));
+        assert!(landing.same_place(&landing));
+        let mut fresh = HtmlTracker::default();
+        fresh.feed("<template>");
+        assert!(landing.same_place(&fresh), "landing where the template is fresh is fine");
+    }
+
+    /// `</script>` in a comment the script opened ends it in HTML only
+    /// (the 22nd assessment, E-2: XHTML and SVG read the comment on).
+    #[test]
+    fn a_script_end_in_an_open_comment_is_refused() {
+        let two =
+            |html: &str| found(html).iter().any(|c| matches!(c, InlineCode::ParsedTwoWays(m) if m.contains("<!--")));
+        for html in [
+            "<script><!-- </script> -->",
+            "<script>x<!-- a </script>",
+            "<script><!--<script></script></script>",
+            "<script><!-- --><!-- </script>",
+        ] {
+            assert!(two(html), "{html}");
+        }
+        for html in [
+            "<script><!-- old --></script>",
+            "<script><!-- x //--></script>",
+            "<script><!--></script>",
+            "<script><!---></script>",
+            "<script>a</script><p><!-- </script> -->",
+            "<style><!-- </style>",
+        ] {
+            assert!(!two(html), "{html}");
+        }
+    }
+
+    /// A template may not end inside a `<template>` (the `Html` joined after
+    /// it would be read in its mode) or a `<noscript>` (it would hide the
+    /// page after it from browsers with scripting on; the 22nd assessment,
+    /// E-1 and E-3).
+    #[test]
+    fn a_template_ends_outside_template_and_noscript() {
+        for html in ["<template>", "<template><p>a</p>", "<noscript>", "<noscript><p>x</p>"] {
+            let mut t = HtmlTracker::default();
+            t.feed(html);
+            assert!(!t.at_top_level(), "{html}");
+        }
+        for html in ["<template><col span=\"2\"></template>", "<noscript>x</noscript>"] {
+            let mut t = HtmlTracker::default();
+            t.feed(html);
+            assert!(t.at_top_level(), "{html}");
+        }
     }
 
     /// Found by the 21st assessment: browsers close HTML elements on their

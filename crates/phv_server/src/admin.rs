@@ -300,6 +300,12 @@ async fn answer(
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n".into()));
     }
+    // The names the site answers for (found by the re-attack of the 22nd
+    // assessment's fixes: a rebound page read `/metrics` of a development
+    // server); a probe asks for an address or `localhost`.
+    if !crate::host_allowed(&state, req.headers().get(hyper::header::HOST)) {
+        return Ok(text(StatusCode::MISDIRECTED_REQUEST, "misdirected request\n".into()));
+    }
     let stopping = state.stopping.load(Ordering::SeqCst);
     Ok(match req.uri().path() {
         "/health" if stopping => text(StatusCode::SERVICE_UNAVAILABLE, "stopping\n".into()),

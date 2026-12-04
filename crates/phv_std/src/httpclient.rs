@@ -375,7 +375,7 @@ fn same_header(a: &str, b: &str) -> bool {
 }
 
 /// A header name as `same_header` compares it.
-fn header_key(name: &str) -> String {
+pub(crate) fn header_key(name: &str) -> String {
     let mut key = String::with_capacity(name.len());
     for c in name.chars() {
         let c = if matches!(c, '_' | '.') { '-' } else { c.to_ascii_lowercase() };

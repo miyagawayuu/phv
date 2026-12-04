@@ -185,6 +185,19 @@ fn html_inside(html: &str, place: &str) -> Option<String> {
         Some(p) => (true, p),
         None => (false, place),
     };
+    // In a `<template>` that holds nothing yet but text and head elements, a
+    // `<col>` makes browsers ignore the start tags after it, also those of
+    // the raw-text elements whose text the template that made the `Html` was
+    // checked as (found by the 22nd assessment, E-1). Any `<col>` is refused.
+    if place == "template" {
+        let col = html.match_indices('<').any(|(i, _)| tag_name_at(b, i + 1, "col"));
+        return col.then(|| {
+            "`<col>` at the start of a `<template>`: `Html` inserted there holds it, and browsers then ignore every \
+             start tag in the template but `<col>` and `<template>`, reading the text of a `<textarea>` or \
+             `<title>` as markup; put the `<col>` in a `<colgroup>`, or insert the `Html` after another element"
+                .to_string()
+        });
+    }
     if place == "select" {
         let tag =
             html.match_indices('<').find_map(|(i, _)| IGNORED_IN_SELECT.iter().find(|t| tag_name_at(b, i + 1, t)));
@@ -807,9 +820,18 @@ fn truthy(vm: &Vm, v: Value) -> Result<bool, VmError> {
 const FRAMING_HEADERS: &[&str] =
     &["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer"];
 
+/// Whether a response header `name` is one the server sets: a framing
+/// header or `proxy-*`, with `_`, `.` and runs of them counted as `-` as for
+/// `HttpClient` (found by the 22nd assessment, A-4: `Content_Length` and
+/// `Transfer.Encoding` were sent beside the server's own, two lengths to a
+/// gateway that reads them as one header).
+pub fn is_server_header(name: &str) -> bool {
+    let key = httpclient::header_key(name);
+    FRAMING_HEADERS.contains(&key.as_str()) || key.starts_with("proxy-")
+}
+
 fn check_header(vm: &Vm, name: &str, value: &str) -> Result<(), VmError> {
-    let lower = name.to_ascii_lowercase();
-    if FRAMING_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
+    if is_server_header(name) {
         return Err(vm.throw("ValueError", format!("the \"{name}\" header is set by the server")));
     }
     let name_ok =
@@ -1583,6 +1605,26 @@ fn core_lookup(name: &str) -> Option<BuiltinFn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 22nd assessment, A-4: spellings a gateway reads as a framing header.
+    #[test]
+    fn server_headers_are_found_in_every_spelling() {
+        for name in [
+            "Content-Length",
+            "content_length",
+            "Content.Length",
+            "content--length",
+            "Transfer_Encoding",
+            "TE",
+            "Proxy_Authorization",
+            "keep.alive",
+        ] {
+            assert!(is_server_header(name), "{name}");
+        }
+        for name in ["Content-Type", "X-Length", "contentlength", "Cache-Control"] {
+            assert!(!is_server_header(name), "{name}");
+        }
+    }
 
     #[test]
     fn every_signature_has_an_implementation() {

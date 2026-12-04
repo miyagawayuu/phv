@@ -1,0 +1,6 @@
+<template><p>ok</p></template>
+<template><p>x</p></template>
+<template><p>a</p><col></template>
+
+--- runtime error ---
+Fatal error: `<col>` at the start of a `<template>`: `Html` inserted there holds it, and browsers then ignore every start tag in the template but `<col>` and `<template>`, reading the text of a `<textarea>` or `<title>` as markup; put the `<col>` in a `<colgroup>`, or insert the `Html` after another element

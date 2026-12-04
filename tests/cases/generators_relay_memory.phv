@@ -1,0 +1,32 @@
+<?phv
+// A relay of a frameless yield-from chain lets go of what it forwarded (22nd
+// assessment, D-1: it kept the first value, a 60 MB string here, for the
+// whole loop, and the next 80 MB ran out the 128 MB limit).
+
+function leaf(): Generator<string> {
+    yield str_repeat("x", 60_000_000);
+    for ($i = 0; $i < 3; $i++) {
+        yield "small";
+    }
+}
+
+function relay(int $d): Generator<string> {
+    if ($d == 0) {
+        yield from leaf();
+    } else {
+        yield from relay($d - 1);
+    }
+}
+
+list<string> $keep = [];
+$n = 0;
+foreach (relay(3) as $_v) {
+    $n++;
+    if ($n >= 2) {
+        // 80 MB more: fits in 128 MB only if the first value was let go.
+        $keep[] = str_repeat("y", 80_000_000);
+        echo "allocated at ", $n, "\n";
+        break;
+    }
+}
+echo "done\n";

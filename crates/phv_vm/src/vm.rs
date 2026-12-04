@@ -978,7 +978,14 @@ struct VirtualRelays {
     out_len: usize,
     guards: usize,
     flushes: u64,
+    /// The function and pc of the outermost and the innermost `TRACE_ENDS`
+    /// relays (none twice), for traces: found when one is first asked for.
+    ends: std::cell::OnceCell<RelayEnds>,
 }
+
+/// The function and pc of the outermost and the innermost relays of a
+/// chain, each outermost first (`VirtualRelays::ends`).
+type RelayEnds = (Vec<(u32, u32)>, Vec<(u32, u32)>);
 
 /// What `relay_step` finds at a relay: the child, the key and value
 /// registers and the exit of its `GenNext`, and the pc its frame shows.
@@ -2212,11 +2219,7 @@ impl Vm {
     /// native calls above the interpreter's frames, innermost first.
     fn thrown_at_native(&self, native: &[(u32, u32)]) -> ThrownAt {
         if !self.vchains.is_empty() {
-            let frames = self.logical_frames();
-            return Self::trimmed(
-                native.iter().copied().chain(frames.iter().rev().copied()),
-                native.len() + frames.len(),
-            );
+            return self.thrown_at_chains(native);
         }
         let n = self.frames.len() + native.len();
         let all = native.iter().copied().chain(self.frames.iter().rev().map(|f| (f.func, f.pc)));
@@ -2233,18 +2236,75 @@ impl Vm {
         ThrownAt { calls, depth: n }
     }
 
-    /// The calls on the stack, outermost first, with the frameless relays of
-    /// `vchains` where their frames would be.
-    fn logical_frames(&self) -> Vec<(u32, u32)> {
-        let mut out = Vec::with_capacity(self.frames.len() + self.vchains.iter().map(|c| c.depth).sum::<usize>());
-        let mut chains = self.vchains.iter().peekable();
-        for (i, f) in self.frames.iter().enumerate() {
-            while let Some(c) = chains.next_if(|c| c.leaf_frame == i) {
-                out.extend(self.relay_chain(&c.root, c.depth).iter().map(|r| (r.func, r.trace_pc)));
-            }
-            out.push((f.func, f.pc));
+    /// `thrown_at_native` with frameless relays (`vchains`) where their
+    /// frames would be: only the calls kept are looked at, so a throw costs
+    /// no more for a deep chain (found by the 22nd assessment, D-2: every
+    /// exception listed every relay of the chain, 17 to 25 times slower).
+    #[cold]
+    #[inline(never)]
+    fn thrown_at_chains(&self, native: &[(u32, u32)]) -> ThrownAt {
+        let n = native.len() + self.frames.len() + self.vchains.iter().map(|c| c.depth).sum::<usize>();
+        // Outermost first; `at` counts the calls passed.
+        let mut kept = Vec::with_capacity(n.min(2 * TRACE_ENDS));
+        let mut at = 0;
+        // `m` calls from `at` on, `get(k)` the k-th; `get` is called for
+        // the kept ones only (none of a gap, whose `get` is never called).
+        let mut take = |m: usize, get: &dyn Fn(usize) -> (u32, u32)| {
+            let first = TRACE_ENDS.saturating_sub(at).min(m);
+            let last = n.saturating_sub(TRACE_ENDS).saturating_sub(at).clamp(first, m);
+            kept.extend((0..first).chain(last..m).map(get));
+            at += m;
+        };
+        let mut from = 0;
+        for c in &self.vchains {
+            take(c.leaf_frame - from, &|k| {
+                let f = &self.frames[from + k];
+                (f.func, f.pc)
+            });
+            from = c.leaf_frame;
+            let (outer, inner) = c.ends.get_or_init(|| self.relay_ends(&c.root, c.depth));
+            take(outer.len(), &|k| outer[k]);
+            // The middle of a chain of more than 2 * TRACE_ENDS relays is
+            // more than TRACE_ENDS calls from either end: never kept.
+            take(c.depth - outer.len() - inner.len(), &|_| unreachable!("phv vm: a trace kept the middle of a chain"));
+            take(inner.len(), &|k| inner[k]);
         }
-        out
+        take(self.frames.len() - from, &|k| {
+            let f = &self.frames[from + k];
+            (f.func, f.pc)
+        });
+        take(native.len(), &|k| native[native.len() - 1 - k]);
+        kept.reverse();
+        ThrownAt { calls: kept.into(), depth: n }
+    }
+
+    /// The function and pc of the outermost and the innermost `TRACE_ENDS`
+    /// relays of a chain (see `VirtualRelays::ends`), outermost first.
+    fn relay_ends(&self, root: &Rc<RefCell<Object>>, depth: usize) -> RelayEnds {
+        let mut outer = Vec::with_capacity(depth.min(TRACE_ENDS));
+        let mut inner = std::collections::VecDeque::with_capacity(TRACE_ENDS);
+        let mut gen = Rc::clone(root);
+        for k in 0..depth {
+            let (call, child) = {
+                let ob = gen.borrow();
+                let (Value::Int(f), Value::Int(pc)) = (&ob.fields[G_FUNC], &ob.fields[G_PC]) else {
+                    unreachable!("phv vm: a relay without its function or pc")
+                };
+                let (child, _, _, _, trace_pc) =
+                    self.relay_step(&ob, *f as u32, *pc as u32).expect("phv vm: a frameless relay changed");
+                ((*f as u32, trace_pc), child)
+            };
+            if k < TRACE_ENDS {
+                outer.push(call);
+            } else {
+                if inner.len() == TRACE_ENDS {
+                    inner.pop_front();
+                }
+                inner.push_back(call);
+            }
+            gen = child;
+        }
+        (outer, inner.into())
     }
 
     /// Calls `line` with the function, file and line of each call of `at`
@@ -2437,6 +2497,20 @@ impl Vm {
             return self.check_deadline();
         }
         Ok(())
+    }
+
+    /// `n` ticks at once.
+    fn charge(&mut self, n: usize) -> Result<(), VmError> {
+        match u32::try_from(n) {
+            Ok(n) if n < self.budget => {
+                self.budget -= n;
+                Ok(())
+            }
+            _ => {
+                self.budget = 1;
+                self.tick()
+            }
+        }
     }
 
     /// The generator object a register holds (the compiler gives the
@@ -2634,6 +2708,22 @@ impl Vm {
             };
             match next {
                 Some((child, child_pc, _)) => {
+                    // The relay's saved loop key and value (hidden temporaries
+                    // that its `GenNext` writes again before anything reads
+                    // them) are let go: while it has no frame the values pass
+                    // it by, and it would keep the last one it forwarded with
+                    // a frame for the whole chain (found by the 22nd
+                    // assessment, D-1: a large first value outlived the next
+                    // ones and ran out the memory limit).
+                    let held: [Value; 2] = {
+                        let mut ob = gen.try_borrow_mut().ok()?;
+                        [child.key, child.val].map(|r| {
+                            ob.fields
+                                .get_mut(G_REGS + r as usize)
+                                .map_or(Value::Null, |f| std::mem::replace(f, Value::Null))
+                        })
+                    };
+                    drop(held);
                     depth += 1;
                     gen = child.gen;
                     pc = child_pc;
@@ -2651,6 +2741,10 @@ impl Vm {
     #[inline(never)]
     fn gen_resume_chain(&mut self, mut link: GenLink, pc: u32) -> Result<(), VmError> {
         let Some((depth, leaf, leaf_pc)) = self.virtual_leaf(&link, pc) else { return self.gen_resume(link, pc) };
+        // The walk counts toward the time limit as entering each relay would
+        // have (found by the 22nd assessment, I-1: a deep chain walked
+        // uncounted ran a check interval past the limit).
+        self.charge(depth)?;
         if self.frames.len() + depth >= self.limits.max_frames {
             return Err(VmError::Fatal("maximum call stack depth exceeded".into()));
         }
@@ -2663,6 +2757,7 @@ impl Vm {
             out_len: self.out.last().map_or(0, |o| o.buf.len()),
             guards: self.guards.len(),
             flushes: self.flushes,
+            ends: std::cell::OnceCell::new(),
         };
         // The leaf is no relay (the walk stopped there), so it is entered
         // in frame `leaf_frame` with its link, or not at all.

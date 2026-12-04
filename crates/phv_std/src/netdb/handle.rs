@@ -51,6 +51,14 @@ pub(crate) fn is_local_host(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether a MySQL socket path is on this machine: a Unix socket, or a
+/// Windows named pipe of this machine (`\\.\pipe\…`); not one named by a
+/// UNC path, which is on another machine.
+pub(crate) fn local_socket(path: &str) -> bool {
+    let p = path.replace('/', "\\");
+    !p.starts_with("\\\\") || p.starts_with("\\\\.\\")
+}
+
 /// The rustls provider every TLS connection uses (ring; installed once as the
 /// process default for the clients that build their own configuration).
 pub(crate) fn tls_init() {
@@ -394,4 +402,18 @@ pub(super) const TIMEOUT_MARGIN_MS: u64 = 100;
 /// deadline approaches, so a statement never runs much past the time limit.
 pub(super) fn needs_new_timeout(current: Option<u64>, ms: u64) -> bool {
     current.is_none_or(|t| ms < t * 3 / 4)
+}
+
+#[cfg(test)]
+mod socket_tests {
+    /// 22nd assessment: a named pipe on another machine is not local.
+    #[test]
+    fn sockets_on_other_machines_are_not_local() {
+        for local in ["/var/run/mysqld/mysqld.sock", r"\\.\pipe\MySQL", "//./pipe/MySQL", "mysql.sock"] {
+            assert!(super::local_socket(local), "{local}");
+        }
+        for remote in [r"\\db\pipe\MySQL", "//db/pipe/MySQL", r"\\?\UNC\db\pipe\x"] {
+            assert!(!super::local_socket(remote), "{remote}");
+        }
+    }
 }

@@ -185,10 +185,10 @@ impl Server {
     /// The documents the editor has open and the `.phv` files of the project,
     /// and whether these are all of them (see `project_walk`).
     fn project_entries(&self, path: &Path) -> (Vec<PathBuf>, bool) {
-        let root = find_root(path);
+        let root = self.root_of(path);
         let mut entries = vec![path.to_path_buf()];
         for p in self.open.keys() {
-            if !entries.contains(p) && find_root(p) == root {
+            if p != path && self.root_of(p) == root {
                 entries.push(p.clone());
             }
         }
@@ -380,8 +380,9 @@ impl Server {
             return Ok(Value::Null);
         }
         // `[fmt] width` of the project, as `phv fmt` uses.
-        let width =
-            phv_driver::load_config(&find_root(path)).map(|c| c.fmt.width).unwrap_or(phv_syntax::format::DEFAULT_WIDTH);
+        let width = phv_driver::load_config(&self.root_of(path))
+            .map(|c| c.fmt.width)
+            .unwrap_or(phv_syntax::format::DEFAULT_WIDTH);
         match phv_syntax::format::format_checked(text, width) {
             Ok(formatted) if formatted != *text => Ok(json!([{
                 "range": { "start": text_position(text, 0), "end": text_position(text, text.len()) },
@@ -440,7 +441,7 @@ impl Server {
         let query = query.to_lowercase();
         let mut roots: Vec<PathBuf> = Vec::new();
         for p in self.open.keys() {
-            let r = find_root(p);
+            let r = self.root_of(p);
             if !roots.contains(&r) {
                 roots.push(r);
             }

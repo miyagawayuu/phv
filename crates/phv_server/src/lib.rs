@@ -28,6 +28,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use phv_driver::config::LogFormat;
 use phv_driver::{compile_cached, load_config, run, Compiled, Config, RunOptions, Teardown};
+use phv_syntax::diag::log_escape;
 use phv_vm::value::html_escape;
 use phv_vm::{FlushSink, HttpCtx, Limits, SessionData, WsCtx};
 use static_files::Validators;
@@ -192,6 +193,10 @@ struct State {
     gz_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `phv serve --watch`: pages get a script that reloads them on changes.
     watch: bool,
+    /// Development mode on a loopback address: requests must name the
+    /// server by a loopback name or address, or a name of `[server] hosts`
+    /// (see `host_allowed`).
+    local_dev: bool,
     /// The last change stamp and when it was taken (every open tab asks each second).
     watch_stamp: tokio::sync::Mutex<Option<(Instant, String)>>,
     /// WebSocket connections and the topics they joined.
@@ -268,6 +273,7 @@ impl State {
             gz_cache: Mutex::new((HashMap::new(), 0)),
             gz_flight: Mutex::new(HashMap::new()),
             watch: false,
+            local_dev: false,
             watch_stamp: tokio::sync::Mutex::new(None),
             hub: Arc::new(Mutex::new(ws::Hub::default())),
             bus: None,
@@ -670,6 +676,9 @@ fn serve_with(
         }
     }
     state.watch = opts.watch && opts.dev && state.embedded.is_none();
+    // A server on every address answers on the loopback one too (found by the
+    // re-attack of the 22nd assessment's fixes: `--host 0.0.0.0 --dev`).
+    state.local_dev = opts.dev && addr.is_some_and(|a| a.ip().is_loopback() || a.ip().is_unspecified());
     if let Some((path, _)) = &state.config.access_log {
         let file = open_access_log(&state.root, path)
             .map_err(|e| format!("cannot open the access log {}: {e}", path.display()))?;
@@ -867,6 +876,24 @@ pub fn set_event_drain_for_tests(limit: Duration) {
     EVENT_DRAIN_MS.store(limit.as_millis().max(1) as u64, Ordering::Relaxed);
 }
 
+/// How long an HTTP/2 connection's responses may wait with none of their
+/// bytes taken: `WRITE_STALL`, unless a test shortened it.
+static H2_STALL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn h2_stall() -> Duration {
+    match H2_STALL_MS.load(Ordering::Relaxed) {
+        0 => WRITE_STALL,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// For tests only (not a setting): shortens the time an HTTP/2 connection's
+/// responses may wait unsent, for every server of this process.
+#[doc(hidden)]
+pub fn set_h2_stall_for_tests(limit: Duration) {
+    H2_STALL_MS.store(limit.as_millis().max(1) as u64, Ordering::Relaxed);
+}
+
 /// Runs connection `$conn` until it ends, until the server stops (then it
 /// finishes the requests it has), or until `$abort` drops it. With `$idle`,
 /// an HTTP/2 connection that has had no request for `H2_IDLE` is closed the
@@ -896,10 +923,18 @@ macro_rules! drive {
                     let written = a.written.load(Ordering::Relaxed);
                     if written != last_written || a.sending.load(Ordering::SeqCst) == 0 {
                         (last_written, progress) = (written, Instant::now());
-                    } else if progress.elapsed() >= WRITE_STALL {
+                    } else if progress.elapsed() >= h2_stall() {
                         // Responses are waiting and the connection has taken
                         // none of their bytes for as long as an HTTP/1.1 write
                         // may stall: the client gives no flow-control window.
+                        // The other requests on it are let finish, and no new
+                        // ones taken (found by the re-attack of the 22nd
+                        // assessment's fixes: one stream given no window, an
+                        // event stream that was cut or any large response,
+                        // dropped a proxy's connection with every visitor's
+                        // request on it); what is left after `H2_GRACE` goes.
+                        conn.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(H2_GRACE, conn.as_mut()).await;
                         break;
                     }
                     if a.idle_for() >= H2_IDLE {
@@ -1147,6 +1182,47 @@ fn as_http1_headers(mut req: Request<Incoming>) -> Result<Request<Incoming>, Box
     Ok(req)
 }
 
+/// Whether the server answers a request for the host `host` names (its
+/// `Host` field, without the port). An IP address, `localhost` and names
+/// under `.localhost` always; a name of `[server] hosts` (one starting with
+/// `.` also its subdomains) always. Another name only when `[server] hosts`
+/// is empty, and, in development mode on a loopback address or every address,
+/// only a name without a dot (a machine's own name: no page on the web has
+/// one)
+/// (found by the 22nd assessment, A-2: a web page whose own name an attacker
+/// pointed at 127.0.0.1 after it loaded (DNS rebinding) read `phv serve`'s
+/// pages as its own origin, the error pages with their source lines, took
+/// a session and a CSRF token and sent forms; the `Origin` and the `Host`
+/// both carried the attacker's name). A request without `Host` (HTTP/1.0)
+/// is answered.
+pub(crate) fn host_allowed(state: &State, host: Option<&HeaderValue>) -> bool {
+    let Some(host) = host else { return true };
+    let Ok(host) = host.to_str() else { return false };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, _)) => return ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => return false,
+        },
+        None => host
+            .rsplit_once(':')
+            .map_or(host, |(n, port)| if port.bytes().all(|b| b.is_ascii_digit()) { n } else { host }),
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.parse::<std::net::Ipv4Addr>().is_ok() || name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    let hosts = &state.config.hosts;
+    if hosts.iter().any(|h| match h.strip_prefix('.') {
+        Some(domain) => name == domain || name.ends_with(h.as_str()),
+        None => name == *h,
+    }) {
+        return true;
+    }
+    // A machine's own name: one label, as DNS writes it.
+    let own_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    hosts.is_empty() && (!state.local_dev || own_name)
+}
+
 async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>) -> Result<Resp, Infallible> {
     let req = match as_http1_headers(req) {
         Ok(req) => req,
@@ -1155,6 +1231,13 @@ async fn handle(state: Arc<State>, peer: SocketAddr, req: Request<Incoming>) -> 
     // Two `Host` fields: the server and a proxy in front may read different ones.
     if req.headers().get_all(hyper::header::HOST).iter().count() > 1 {
         return Ok(simple(StatusCode::BAD_REQUEST, "text/plain", "bad request: more than one Host".into()));
+    }
+    if !host_allowed(&state, req.headers().get(hyper::header::HOST)) {
+        return Ok(simple(
+            StatusCode::MISDIRECTED_REQUEST,
+            "text/plain",
+            "misdirected request: this server does not answer for that host name (add it to [server] hosts)".into(),
+        ));
     }
     let start = Instant::now();
     let mut req = req;
@@ -1649,7 +1732,11 @@ fn log_request(state: &State, ip: &str, method: &Method, path: &str, status: u16
     let path = clip(path, LOG_PATH_MAX);
     // An extension method may be as long as a path (found by the 1.0.0 audit too).
     let method = clip(method.as_str(), 32);
-    let line = format!("{method} {path} {status} {ms:.1}ms\n");
+    // Escaped as every log line is: a path may hold C1 controls, line
+    // separators and bidi overrides, which hyper lets through as UTF-8 (found
+    // by the 22nd assessment, A-1: U+0085 and U+2028 forged a second line to
+    // log readers, U+009B acted on terminals, U+202E reversed what was shown).
+    let line = format!("{} {} {status} {ms:.1}ms\n", log_escape(&method), log_escape(&path));
     let format = state.config.access_log.as_ref().map(|(_, f)| f).filter(|_| state.log.has_file());
     let Some(format) = format else { return state.log.line(line, None) };
     let time = {
@@ -1658,8 +1745,8 @@ fn log_request(state: &State, ip: &str, method: &Method, path: &str, status: u16
     };
     let access = match format {
         LogFormat::Text => {
-            let path = path.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("{time} {ip} \"{method} {path}\" {status} {ms:.1}ms\n")
+            let path = log_escape(&path.replace('\\', "\\\\").replace('"', "\\\""));
+            format!("{time} {ip} \"{} {path}\" {status} {ms:.1}ms\n", log_escape(&method))
         }
         LogFormat::Json => {
             let mut v = serde_json::json!({
@@ -1673,10 +1760,27 @@ fn log_request(state: &State, ip: &str, method: &Method, path: &str, status: u16
             if let Some(id) = id {
                 v["id"] = serde_json::Value::from(id);
             }
-            format!("{v}\n")
+            json_log_line(&v.to_string())
         }
     };
     state.log.line(line, Some(access));
+}
+
+/// A JSON log line with what `log_escape` escapes written as `\uXXXX`:
+/// serde_json leaves C1 controls, line separators and bidi controls raw in
+/// strings (22nd assessment, A-1). They are all in the BMP, and outside
+/// strings JSON has none of them.
+fn json_log_line(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() + 1);
+    for c in json.chars() {
+        if log_escape(c.encode_utf8(&mut [0; 4])).len() > c.len_utf8() {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    out
 }
 
 fn simple(status: StatusCode, content_type: &str, body: String) -> Resp {
@@ -2527,7 +2631,10 @@ impl State {
         // CSRF: form-style requests that change state must carry the token from
         // csrf_field(). Browsers can send these cross-site without asking, unlike
         // JSON requests, which need a CORS preflight.
-        let unsafe_method = matches!(parts.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+        // Every method but the safe ones: methods are case-sensitive, and `post`
+        // was not `POST` here (found by the 22nd assessment; browsers send no
+        // such method cross-site without a preflight).
+        let unsafe_method = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
         let simple_body = content_type.is_empty()
             || content_type.starts_with("application/x-www-form-urlencoded")
             || content_type.starts_with("multipart/form-data")
@@ -2804,9 +2911,7 @@ impl State {
         for (name, value) in std::mem::take(&mut http.resp_headers) {
             let lower = name.to_ascii_lowercase();
             // Framing headers belong to the server (checked in the builtin too).
-            if ["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer"]
-                .contains(&lower.as_str())
-            {
+            if phv_std::is_server_header(&name) {
                 continue;
             }
             sets_cookie |= lower == "set-cookie";
@@ -3339,6 +3444,58 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 22nd assessment, A-1: a JSON access-log line keeps C1 controls, line
+    /// separators and bidi controls out of the file as `\uXXXX`.
+    #[test]
+    fn json_log_lines_escape_what_forges_or_hides_lines() {
+        let v = serde_json::json!({ "path": "/x\u{9b}31m\u{85}GET /admin\u{2028}\u{202e}gnp.exe é" });
+        let line = json_log_line(&v.to_string());
+        assert_eq!(line, "{\"path\":\"/x\\u009b31m\\u0085GET /admin\\u2028\\u202egnp.exe é\"}\n");
+        let back: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, v);
+    }
+
+    /// 22nd assessment, A-2: development mode on a loopback address answers
+    /// only names that cannot be rebound to it, unless `[server] hosts`
+    /// names them.
+    #[test]
+    fn a_rebound_name_is_not_answered_in_local_development() {
+        let root = PathBuf::from(".");
+        let allowed = |state: &State, host: &str| host_allowed(state, Some(&HeaderValue::from_str(host).unwrap()));
+        let mut state = State::new(root.clone(), true, Duration::from_secs(5), Config::default_for(&root));
+        state.local_dev = true;
+        assert!(host_allowed(&state, None));
+        for ok in [
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "localhost",
+            "LOCALHOST:3000",
+            "app.localhost:8080",
+            "localhost.",
+            "test",
+            "mypc:80",
+        ] {
+            assert!(allowed(&state, ok), "{ok}");
+        }
+        for refused in ["evil.example:8080", "evil.example", "localhost.evil.example", "[::1", "a b"] {
+            assert!(!allowed(&state, refused), "{refused}");
+        }
+        state.config.hosts = vec!["dev.example".into(), ".corp.example".into()];
+        assert!(allowed(&state, "dev.example:8080"));
+        assert!(allowed(&state, "Corp.Example"));
+        assert!(allowed(&state, "a.corp.example"));
+        assert!(!allowed(&state, "xcorp.example"));
+        assert!(!allowed(&state, "evil.example"));
+        // Not in development mode on loopback: every name, unless the list
+        // names some.
+        let mut state = State::new(root.clone(), false, Duration::from_secs(5), Config::default_for(&root));
+        assert!(allowed(&state, "www.example"));
+        state.config.hosts = vec!["www.example".into()];
+        assert!(allowed(&state, "www.example"));
+        assert!(!allowed(&state, "other.example"));
+        assert!(allowed(&state, "10.0.0.1"));
+    }
 
     #[test]
     fn image_conversion_slots_follow_the_worker_count() {

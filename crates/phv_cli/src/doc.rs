@@ -307,10 +307,14 @@ pub fn collect_modules(paths: &[PathBuf], std: bool) -> Vec<DocModule> {
 
 // ----- Markdown -------------------------------------------------------------
 
-/// A fence for `code`: longer than any run of backticks in it, so that
-/// nothing in the code ends the block.
-fn fence(code: &str) -> String {
-    "`".repeat(longest_backticks(code).max(2) + 1)
+/// `code` as a block of code: an HTML `<pre>` block with the code escaped,
+/// which every dialect of Markdown passes on as it is and none reads as
+/// Markdown, also after a list (found by the 22nd assessment, F-3: a fenced
+/// block is a paragraph to a renderer without fences, the original
+/// Markdown.pl among them, and an example line such as `# x` then let the
+/// HTML after it through; an indented block goes on a list item before it).
+fn code_block(code: &str) -> String {
+    format!("<pre lang=\"phv\">\n{}\n</pre>\n", esc(code))
 }
 
 fn longest_backticks(s: &str) -> usize {
@@ -339,11 +343,10 @@ fn md_text(text: &str, out: &mut String) {
         if is_code(lines[i]) {
             let code: Vec<&str> = lines[i..j].iter().map(|l| l.trim_start_matches(' ')).collect();
             let code = code.join("\n");
-            let fence = fence(&code);
             if !out.ends_with("\n\n") {
                 out.push('\n');
             }
-            out.push_str(&format!("{fence}phv\n{code}\n{fence}\n"));
+            out.push_str(&code_block(&code));
             if j < lines.len() {
                 out.push('\n');
             }
@@ -494,8 +497,7 @@ pub fn markdown(modules: &[DocModule], title: &str) -> String {
             out.push('\n');
         }
         for item in &m.items {
-            let fence = fence(&item.signature);
-            out.push_str(&format!("### {} {}\n\n{fence}phv\n{}\n{fence}\n\n", item.kind, item.name, item.signature));
+            out.push_str(&format!("### {} {}\n\n{}\n", item.kind, item.name, code_block(&item.signature)));
             if !item.doc.is_empty() {
                 out.push_str(&md_escape(&item.doc));
                 out.push_str("\n\n");
@@ -639,7 +641,7 @@ mod tests {
             [("public function length(): float", "Distance from the origin."), ("public int $x", "Across."),]
         );
         let md = markdown(&[m], "API");
-        assert!(md.contains("```phv\nimport lib.greet.greet;\n```"), "{md}");
+        assert!(md.contains("<pre lang=\"phv\">\nimport lib.greet.greet;\n</pre>\n"), "{md}");
         assert!(md.contains("- `public int $x` — Across."));
         let page = html(&[document("lib.greet", SRC)], "API <x>");
         assert!(page.contains("<title>API &lt;x&gt;</title>"));
@@ -689,13 +691,22 @@ mod tests {
         assert_eq!(md_escape("https://a.b/`c WWW.d.e x@y.z a|b"), "https&#58;//a.b/\\`c WWW&#46;d.e x&#64;y.z a\\|b");
         // A fence of tildes (struck text stays).
         assert_eq!(md_escape("a\n ~~~ <img>\n> ~~~~x ~~b~~"), "a\n \\~~~ &lt;img>\n> \\~~~~x ~~b~~");
-        // Code blocks and code spans of signatures get fences that their text cannot end.
+        // Code blocks are escaped HTML; code spans of signatures get runs of backticks their text cannot end.
         let src = "<?phv\n// Module.\n//\n//   ```\n//   <img src=x onerror=mk1>\n\n/** Doc. */\nexport function f(string $s = \"\n```\n<img src=y onerror=mk1>\"): void {}\n\nexport class C {\n    public function g(string $t = \"`<b>\"): void {}\n}\n";
         let md = markdown(&[document("lib.<i>m", src)], "API");
-        assert!(md.contains("````phv\n```\n<img src=x onerror=mk1>\n````\n"), "{md}");
-        assert!(md.contains("\n````phv\nfunction f(string $s = \""), "{md}");
+        assert!(md.contains("<pre lang=\"phv\">\n```\n&lt;img src=x onerror=mk1&gt;\n</pre>\n"), "{md}");
+        assert!(md.contains("\n<pre lang=\"phv\">\nfunction f(string $s = &quot; ``` &lt;img src=y onerror=mk1&gt;&quot;): void\n</pre>\n"), "{md}");
         assert!(md.contains("- `` public function g(string $t = \"`<b>\"): void ``\n"), "{md}");
         assert!(md.contains("- [lib.&lt;i>m](#libim)\n") && md.contains("\n## lib.&lt;i>m\n"), "{md}");
+        // Examples after a list, and lines that start blocks, stay code (22nd assessment, F-3).
+        let src = "<?phv\n// Module.\n//\n// - a list\n//\n//   # Example\n//   <img src=x onerror=mk1>\n//   > <b>\n\n/** Doc. */\nexport function h(): void {}\n";
+        let md = markdown(&[document("lib.m", src)], "API");
+        assert!(
+            md.contains(
+                "- a list\n\n<pre lang=\"phv\">\n# Example\n&lt;img src=x onerror=mk1&gt;\n&gt; &lt;b&gt;\n</pre>\n"
+            ),
+            "{md}"
+        );
     }
 
     /// Whatever a comment holds, the only backticks left unescaped in its

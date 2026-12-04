@@ -703,10 +703,13 @@ mod tests {
         let id = crate::testing::run_id();
         let (t, rb, wr) = (format!("phv_{id}_txs"), format!("phv_{id}_txs_rb"), format!("phv_{id}_txs_wr"));
         let (again, inner) = (format!("phv_{id}_txs_again"), format!("phv_{id}_txs_inner"));
+        let (lower, sneaky) = (format!("phv_{id}_txs_lower"), format!("phv_{id}_txs_sneaky"));
+        let silent = format!("phv_{id}_txs_silent");
         // Runs `sql` and says whether it ended the transaction it found open.
         let run = |c: &mut super::my::MyConn, sql: &str| -> bool {
             c.conn.query_drop(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
             c.note_tx();
+            c.check_tracking(sql);
             let ended = c.take_tx_ended();
             eprintln!("{:8} {} {sql}", c.tx_state(), if ended { "ENDED" } else { "     " });
             ended
@@ -718,6 +721,12 @@ mod tests {
             format!("CREATE PROCEDURE {wr}() UPDATE {t} SET v = 'p' WHERE id = 1"),
             // Ends the transaction and begins another that does the same kind of thing.
             format!("CREATE PROCEDURE {again}() BEGIN ROLLBACK; START TRANSACTION; UPDATE {t} SET v = 'q' WHERE id = 1; END"),
+            // The same, with the report of transactions lowered first (22nd
+            // assessment, B-1), and put back after.
+            format!("CREATE PROCEDURE {lower}() BEGIN SET SESSION session_track_transaction_info = 'STATE'; ROLLBACK; START TRANSACTION; UPDATE {t} SET v = 's' WHERE id = 1; END"),
+            format!("CREATE PROCEDURE {sneaky}() BEGIN SET SESSION session_track_system_variables = ''; SET SESSION session_track_transaction_info = 'STATE'; ROLLBACK; START TRANSACTION; UPDATE {t} SET v = 't' WHERE id = 1; SET SESSION session_track_transaction_info = 'CHARACTERISTICS'; SET SESSION session_track_system_variables = '*'; END"),
+            // Turns the report of variables off first, which the server does not report.
+            format!("CREATE PROCEDURE {silent}() BEGIN SET SESSION session_track_system_variables = ''; SET SESSION session_track_transaction_info = 'STATE'; ROLLBACK; START TRANSACTION; UPDATE {t} SET v = 'u' WHERE id = 1; END"),
             format!("CREATE PROCEDURE {inner}() BEGIN SAVEPOINT p1; UPDATE {t} SET v = 'r' WHERE id = 1; SELECT COUNT(*) FROM {t}; ROLLBACK TO SAVEPOINT p1; END"),
         ] {
             assert!(!run(&mut c, &sql), "{sql}: no transaction was open");
@@ -771,11 +780,40 @@ mod tests {
         assert!(!run(&mut c, &format!("UPDATE {t} SET v = 'g' WHERE id = 1")));
         assert!(run(&mut c, &format!("CALL {again}()")), "ROLLBACK; START TRANSACTION; UPDATE in a procedure");
         assert!(run(&mut c, "ROLLBACK"));
+        // The same with the report lowered, by the procedure or before it:
+        // the change of the setting is an end, and the setting is made again.
+        for proc in [&lower, &sneaky, &silent] {
+            assert!(!run(&mut c, "BEGIN"));
+            assert!(!run(&mut c, &format!("UPDATE {t} SET v = 'h' WHERE id = 1")));
+            assert!(run(&mut c, &format!("CALL {proc}()")), "{proc}");
+            assert!(run(&mut c, "ROLLBACK"));
+        }
+        for set in ["session_track_transaction_info = 'STATE'", "session_track_system_variables = ''"] {
+            assert!(!run(&mut c, &format!("SET SESSION {set}")), "{set}: no transaction was open");
+            assert!(!run(&mut c, "BEGIN"));
+            assert!(!run(&mut c, &format!("UPDATE {t} SET v = 'i' WHERE id = 1")));
+            assert!(run(&mut c, &format!("CALL {again}()")), "{set}: put back");
+            assert!(run(&mut c, "ROLLBACK"));
+        }
+        assert!(!run(&mut c, "BEGIN"));
+        assert!(run(&mut c, "SET SESSION session_track_transaction_info = 'STATE'"), "a change in a transaction");
+        assert!(run(&mut c, "ROLLBACK"));
+        // Changed unreported in a transaction, then a procedure.
+        assert!(!run(&mut c, "BEGIN"));
+        assert!(!run(&mut c, &format!("UPDATE {t} SET v = 'j' WHERE id = 1")));
+        assert!(!run(&mut c, "SET SESSION session_track_system_variables = ''"));
+        assert!(!run(&mut c, "SET SESSION session_track_transaction_info = 'STATE'"));
+        assert!(!run(&mut c, "PREPARE phv_c FROM 'SELECT 1'"));
+        assert!(run(&mut c, "EXECUTE phv_c"), "settings found changed after EXECUTE");
+        assert!(run(&mut c, "ROLLBACK"));
+        assert!(!run(&mut c, "BEGIN"));
+        assert!(!run(&mut c, &format!("CALL {wr}()")), "settings kept: the transaction goes on");
+        assert!(run(&mut c, "ROLLBACK"));
         // After the reset of a pooled connection the state is reported again.
         assert!(c.reset());
         assert!(!run(&mut c, "BEGIN"));
         assert!(run(&mut c, &format!("CALL {rb}()")));
-        let drops = [rb, wr, again, inner].map(|p| format!("DROP PROCEDURE {p}"));
+        let drops = [rb, wr, again, inner, lower, sneaky, silent].map(|p| format!("DROP PROCEDURE {p}"));
         for sql in drops.into_iter().chain([format!("DROP TABLE {t}, {t}_2")]) {
             run(&mut c, &sql);
         }

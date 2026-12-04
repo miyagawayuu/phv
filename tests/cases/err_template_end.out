@@ -1,18 +1,18 @@
-error: the template ends inside a tag, comment, `<script>`/`<style>` or `<svg>`
+error: the template ends inside a tag, comment, `<script>`/`<style>`, `<svg>`, `<template>` or `<noscript>`
  --> views/half_link.phv.html:1:10
   |
 1 | <a href="
   |          ^
   = note: close everything the template opens: its output is `Html`, which can be joined with other `Html` values
 
-error: the template ends inside a tag, comment, `<script>`/`<style>` or `<svg>`
+error: the template ends inside a tag, comment, `<script>`/`<style>`, `<svg>`, `<template>` or `<noscript>`
  --> views/open_svg.phv.html:2:1
   |
 2 | 
   | ^
   = note: close everything the template opens: its output is `Html`, which can be joined with other `Html` values
 
-error: the template ends inside a tag, comment, `<script>`/`<style>` or `<svg>`
+error: the template ends inside a tag, comment, `<script>`/`<style>`, `<svg>`, `<template>` or `<noscript>`
  --> views/open_comment.phv.html:2:1
   |
 2 | 

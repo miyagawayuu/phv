@@ -403,7 +403,12 @@ const KEEP_BYTES: usize = 16 << 20;
 /// another machine is not resolved (that would contact the host; found by the
 /// 15th assessment), and its text is not used.
 fn canonical_doc(p: &Path) -> Option<PathBuf> {
-    if phv_std::safefs::on_another_machine_below(&find_root(p), p) {
+    canonical_in(&find_root(p), p)
+}
+
+/// `canonical_doc` of a document of project `root`.
+fn canonical_in(root: &Path, p: &Path) -> Option<PathBuf> {
+    if phv_std::safefs::on_another_machine_below(root, p) {
         return None;
     }
     p.canonicalize().ok()
@@ -417,6 +422,12 @@ struct Server {
     /// by every request: 300 such documents delayed an answer by 50 seconds
     /// (21st assessment).
     canonical: HashMap<PathBuf, Option<PathBuf>>,
+    /// The project of each open document (`find_root`), found when it was
+    /// opened and again when it is saved, as `canonical` (found by the 22nd
+    /// assessment, F-4: each project request looked for the `phv.toml` of
+    /// every open document, a quarter of a million paths for 1,000 documents
+    /// 250 folders deep).
+    roots: HashMap<PathBuf, PathBuf>,
     /// Files we published diagnostics for, per entry document.
     reported: HashMap<PathBuf, HashSet<String>>,
     /// Open documents larger than sources may be: kept without their text, so
@@ -443,6 +454,7 @@ impl Server {
         Server {
             open: HashMap::new(),
             canonical: HashMap::new(),
+            roots: HashMap::new(),
             reported: HashMap::new(),
             too_large: HashSet::new(),
             generation: 0,
@@ -468,6 +480,21 @@ impl Server {
     fn changed(&mut self) {
         self.generation += 1;
         self.analyses.get_mut().clear();
+    }
+
+    /// The project of `p`: as remembered for an open document.
+    pub(super) fn root_of(&self, p: &Path) -> PathBuf {
+        match self.roots.get(p) {
+            Some(r) => r.clone(),
+            None => find_root(p),
+        }
+    }
+
+    /// Finds again the project and canonical path of open document `p`.
+    fn locate(&mut self, p: &Path) {
+        let root = find_root(p);
+        self.canonical.insert(p.to_path_buf(), canonical_in(&root, p));
+        self.roots.insert(p.to_path_buf(), root);
     }
 
     /// The canonical path of `p`: as remembered for an open document.
@@ -545,7 +572,7 @@ impl Server {
         if let Some(c) = self.canonical_of(path) {
             overlay.insert(c, text);
         }
-        analyze_for_editor(&find_root(path), path, overlay)
+        analyze_for_editor(&self.root_of(path), path, overlay)
     }
 
     fn completion(&self, path: &Path, line: u64, character: u64, invoked: bool) -> Value {
@@ -679,7 +706,7 @@ impl Server {
         if self.checked.get(path).is_some_and(|(g, at)| *g == self.generation && at.elapsed() < ANALYSIS_AGE) {
             return;
         }
-        let root = find_root(path);
+        let root = self.root_of(path);
         let a = analyze(&root, path, self.overlay());
         self.checked.insert(path.to_path_buf(), (self.generation, Instant::now()));
         let mut by_file: HashMap<String, Vec<Value>> = HashMap::new();
@@ -814,7 +841,7 @@ fn serve(inbox: &Inbox, out: &mut impl Write) -> Option<i32> {
                         doc_path(params).filter(|p| server.open.contains_key(p) || server.open.len() < MAX_OPEN)
                     {
                         let text = params["textDocument"]["text"].as_str().unwrap_or("");
-                        server.canonical.insert(p.clone(), canonical_doc(&p));
+                        server.locate(&p);
                         let text = server.admit(&p, text);
                         server.open.insert(p.clone(), text);
                         server.changed();
@@ -838,6 +865,7 @@ fn serve(inbox: &Inbox, out: &mut impl Write) -> Option<i32> {
                         server.open.remove(&p);
                         server.too_large.remove(&p);
                         server.canonical.remove(&p);
+                        server.roots.remove(&p);
                         server.reported.remove(&p);
                         server.checked.remove(&p);
                         server.changed();
@@ -915,8 +943,10 @@ fn serve(inbox: &Inbox, out: &mut impl Write) -> Option<i32> {
                     // Only documents the editor opened are checked.
                     if let Some(p) = doc_path(params).filter(|p| server.open.contains_key(p)) {
                         // A new document is on disk from its first save on.
-                        if server.canonical.get(&p).is_some_and(Option::is_none) {
-                            server.canonical.insert(p.clone(), canonical_doc(&p));
+                        // A `phv.toml` may have been made since too.
+                        let (root, canonical) = (server.roots.get(&p).cloned(), server.canonical.get(&p).cloned());
+                        server.locate(&p);
+                        if server.roots.get(&p) != root.as_ref() || server.canonical.get(&p) != canonical.as_ref() {
                             server.changed();
                         }
                         schedule(&mut due, p, Instant::now(), false);

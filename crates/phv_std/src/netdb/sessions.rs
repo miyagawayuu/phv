@@ -503,13 +503,42 @@ pub(super) fn my_no_table(e: &mysql::Error) -> bool {
 }
 
 /// Removes the session `x` from the bookkeeping under prefix `q`, without
-/// removing the session itself.
+/// removing the session itself; and the helpers of the scripts that count.
+/// Bookkeeping another writer of the server damaged is mended, not failed on
+/// (found by the 22nd assessment, G-3: one `bytes` that was not an integer
+/// made every session write of the site fail, for good): a `size` that is
+/// not a hash, or a set that is not a sorted set, is started again, a size that is not a number counts 0, and a
+/// `bytes` that is not an integer is counted again from the sizes.
 const REDIS_SESSION_FORGET: &str = r#"
+local function mend(q)
+  local t = redis.call('TYPE', q .. 'size')['ok']
+  if t ~= 'hash' and t ~= 'none' then redis.call('DEL', q .. 'size', q .. 'bytes') end
+  for _, z in ipairs({'new', 'back', 'keep'}) do
+    t = redis.call('TYPE', q .. z)['ok']
+    if t ~= 'zset' and t ~= 'none' then redis.call('DEL', q .. z) end
+  end
+end
+-- Adds `d` to the byte count under `q`, once `size` holds the change.
+local function add(q, d)
+  local k = q .. 'bytes'
+  local t = redis.call('TYPE', k)['ok']
+  if t == 'none' then return redis.call('INCRBY', k, d) end
+  if t == 'string' then
+    local v = redis.call('GET', k)
+    if string.match(v, '^%-?%d+$') and #v <= 15 then return redis.call('INCRBY', k, d) end
+  end
+  local n = 0
+  for _, v in ipairs(redis.call('HVALS', q .. 'size')) do n = n + (tonumber(v) or 0) end
+  redis.call('DEL', k)
+  redis.call('SET', k, n)
+  return n
+end
 local function forget(q, x)
+  mend(q)
   local sz = redis.call('HGET', q .. 'size', x)
   if sz then
     redis.call('HDEL', q .. 'size', x)
-    redis.call('INCRBY', q .. 'bytes', -tonumber(sz))
+    add(q, -(tonumber(sz) or 0))
   end
   redis.call('ZREM', q .. 'new', x)
   redis.call('ZREM', q .. 'back', x)
@@ -536,23 +565,24 @@ local ttl, new_ttl, max_n, max_b = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumbe
 local k = 'phv:session:' .. id
 local exists = redis.call('EXISTS', k) == 1
 if (mode == 'update' and not exists) or (mode == 'insert' and exists) then return 0 end
+mend(p)
 local function drop(x)
-  local sz = tonumber(redis.call('HGET', p .. 'size', x) or '0')
+  local sz = tonumber(redis.call('HGET', p .. 'size', x) or '0') or 0
   redis.call('DEL', 'phv:session:' .. x)
   redis.call('HDEL', p .. 'size', x)
   redis.call('ZREM', p .. 'new', x)
   redis.call('ZREM', p .. 'back', x)
   redis.call('ZREM', p .. 'keep', x)
-  return redis.call('INCRBY', p .. 'bytes', -sz)
+  return add(p, -sz)
 end
 if o ~= '' then forget(o, id) end
 -- Forget sessions Redis has expired since (a few per write).
 for _, x in ipairs(redis.call('ZRANGEBYSCORE', p .. 'new', '-inf', now - new_ttl, 'LIMIT', 0, 50)) do drop(x) end
 for _, x in ipairs(redis.call('ZRANGEBYSCORE', p .. 'back', '-inf', now - ttl, 'LIMIT', 0, 50)) do drop(x) end
-local old = tonumber(redis.call('HGET', p .. 'size', id) or '0')
+local old = tonumber(redis.call('HGET', p .. 'size', id) or '0') or 0
 redis.call('SET', k, value, 'PX', px)
 redis.call('HSET', p .. 'size', id, size)
-local total = redis.call('INCRBY', p .. 'bytes', size - old)
+local total = add(p, size - old)
 if back == '1' then
   local created = tonumber(string.match(value, '^(%d+)')) or now
   redis.call('ZREM', p .. 'new', id)
@@ -1310,6 +1340,51 @@ mod tests {
                 let Reply::Int(n) = redis_run(c, &[b"TTL", k.as_bytes()], until).unwrap() else { panic!() };
                 assert!((595..=600).contains(&n), "{var}: {n}");
             }
+        }
+    }
+
+    /// Damaged Redis bookkeeping is mended, not failed on (22nd assessment,
+    /// G-3: a `bytes` that was not an integer failed every session write of
+    /// the site, for good).
+    #[test]
+    fn damaged_redis_session_bookkeeping_is_mended() {
+        let Some((_, spec)) = test_servers().into_iter().find(|(v, _)| *v == "PHV_TEST_REDIS_URL") else { return };
+        let ns = crate::testing::namespace(0x53);
+        let ns = Some(ns.as_str());
+        let p = redis_sessions_prefix(ns);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let row = SessionRow { data: "{\"user\":42}".into(), created: now, last: now, returned: true };
+        let damage: [&[&[u8]]; 5] = [
+            &[b"SET", b"bytes", b"notanumber"],
+            &[b"SET", b"bytes", b"1e5"],
+            &[b"HSET", b"size", b"x", b"abc"],
+            &[b"SET", b"size", b"x"],
+            &[b"SET", b"new", b"x"],
+        ];
+        for cmd in damage {
+            let key = key_in_shard_0(0);
+            assert!(session_insert(&spec, ns, &key, &row, &limits()).unwrap());
+            let until = Instant::now() + Duration::from_secs(5);
+            let (mut conn, _, _) = session_conn(&spec, ns).unwrap();
+            let SessionConn::Redis(c) = &mut conn else { unreachable!() };
+            let name = format!("{p}{}", String::from_utf8_lossy(cmd[1]));
+            let mut args = cmd.to_vec();
+            args[1] = name.as_bytes();
+            redis_run(c, &[b"DEL", name.as_bytes()], until).unwrap();
+            redis_run(c, &args, until).unwrap();
+            let what = String::from_utf8_lossy(&args.concat()).into_owned();
+            // A write, a write of a new session, and a removal all go on.
+            assert!(session_update(&spec, ns, &key, &row, &limits()).unwrap(), "{what}");
+            let other = key_in_shard_0(1);
+            assert!(session_insert(&spec, ns, &other, &row, &limits()).unwrap(), "{what}");
+            assert_eq!(session_read(&spec, ns, &other).unwrap().map(|r| r.data), Some(row.data.clone()), "{what}");
+            assert!(session_remove(&spec, ns, &other).unwrap(), "{what}");
+            // The count is an integer again, of the sizes the hash holds.
+            let k = format!("{p}bytes");
+            let Reply::Bulk(b) = redis_run(c, &[b"GET", k.as_bytes()], until).unwrap() else { panic!("{what}") };
+            let n: i64 = String::from_utf8(b).unwrap().parse().expect("an integer");
+            assert!(n >= 0, "{what}: {n}");
+            assert!(session_remove(&spec, ns, &key).unwrap(), "{what}");
         }
     }
 

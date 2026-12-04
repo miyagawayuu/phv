@@ -1,0 +1,7 @@
+<?phv
+// `</script>` inside a `<!--` the script opened ends the script for HTML
+// only: XHTML and SVG read the comment on, and what follows as script (22nd
+// assessment, E-2). The template is refused.
+$q = "x";
+?>
+<script><!--<script></script>var g = <?= $q ?>;</script>-->

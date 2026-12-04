@@ -54,11 +54,16 @@ pub fn valid_name(name: &str) -> bool {
     if name.chars().any(|c| c.is_control()) {
         return false;
     }
+    !is_device_name(name)
+}
+
+/// Whether Windows maps a file of this name to a device (`CON`, `nul.txt`,
+/// `COM¹`, `CONIN$`, `con .txt`), whatever the extension.
+pub fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || numbered.is_some_and(|d| (d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) || matches!(d, "¹" | "²" | "³"));
-    !device
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || numbered.is_some_and(|d| (d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) || matches!(d, "¹" | "²" | "³"))
 }
 
 /// The normal components of a relative path, each checked with `valid_name`.

@@ -16,6 +16,7 @@
 //! [server]
 //! workers = 16            # scripts running at once (default: 2 per CPU, at least 8)
 //! streams_per_address = 4 # pages streaming with flush() at once from one address (default: workers / 4, at least 2; 0: no limit)
+//! hosts = ["example.com", ".example.com"]  # host names answered (default: any; in development on 127.0.0.1 only localhost)
 //! static_max_age = 3600   # Cache-Control max-age of static files (default: revalidate each time)
 //! compress = true         # gzip text responses for clients that accept it (default)
 //! access_log = "logs/access.log"  # also write the access log to this file
@@ -675,6 +676,9 @@ struct ServerSection {
     workers: Option<usize>,
     /// Pages streaming with `flush()` at once from one client address (0: no limit).
     streams_per_address: Option<usize>,
+    /// The host names the server answers for (`.example.com`: and its
+    /// subdomains), besides IP addresses and `localhost`.
+    hosts: Option<Vec<String>>,
     /// `Cache-Control: public, max-age=N` for static files (default: `no-cache`).
     static_max_age: Option<u64>,
     /// Compress text responses with gzip (default: true).
@@ -1003,6 +1007,10 @@ pub struct Config {
     pub workers: usize,
     /// Pages streaming with `flush()` at once from one client address; 0 is no limit.
     pub streams_per_address: usize,
+    /// `[server] hosts`, lowercased: the host names the server answers for
+    /// besides IP addresses and `localhost` (empty: any name, but in
+    /// development mode on a loopback address).
+    pub hosts: Vec<String>,
     pub csp: Csp,
     pub requests_per_minute: u32,
     /// Directory for session files; None keeps sessions in memory.
@@ -1062,6 +1070,7 @@ impl Config {
             memory_limit_mb: default_memory(),
             workers: default_workers(),
             streams_per_address: default_streams(default_workers()),
+            hosts: Vec::new(),
             csp: Csp::Policy(DEFAULT_CSP.into()),
             requests_per_minute: 0,
             session_dir: None,
@@ -1480,6 +1489,23 @@ pub fn parse_config_with_jobs(root: &Path, text: &str, jobs_given: Option<Vec<St
     if file.server.static_max_age.is_some_and(|a| a > 31_536_000) {
         return Err("[server].static_max_age must be at most 31536000 seconds (a year)".into());
     }
+    let mut hosts = Vec::new();
+    for h in file.server.hosts.clone().unwrap_or_default() {
+        let name = h.trim_end_matches('.').to_ascii_lowercase();
+        let bare = name.strip_prefix('.').unwrap_or(&name);
+        let label_ok =
+            |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if bare.is_empty() || bare.len() > 253 || !bare.split('.').all(label_ok) {
+            return Err(format!(
+                "[server].hosts: {:?} is not a host name (write \"example.com\", or \".example.com\" for it and its subdomains)",
+                h.chars().take(80).collect::<String>()
+            ));
+        }
+        if hosts.len() >= 256 {
+            return Err("[server].hosts may list at most 256 names".into());
+        }
+        hosts.push(name);
+    }
     let shutdown_timeout = file.server.shutdown_timeout.unwrap_or(30);
     if shutdown_timeout > 3600 {
         return Err("[server].shutdown_timeout must be at most 3600 seconds".into());
@@ -1618,6 +1644,7 @@ pub fn parse_config_with_jobs(root: &Path, text: &str, jobs_given: Option<Vec<St
         memory_limit_mb: file.security.memory_limit_mb,
         workers,
         streams_per_address: file.server.streams_per_address.unwrap_or_else(|| default_streams(workers)),
+        hosts,
         csp,
         requests_per_minute: file.security.requests_per_minute,
         session_dir,
@@ -1668,6 +1695,21 @@ mod tests {
         let r = load_config(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         r
+    }
+
+    /// 22nd assessment, A-2: the names a server answers for.
+    #[test]
+    fn server_hosts_are_host_names() {
+        assert!(load("").unwrap().hosts.is_empty());
+        let c = load("[server]\nhosts = [\"Example.COM.\", \".example.com\", \"dev_1.local\"]\n").unwrap();
+        assert_eq!(c.hosts, ["example.com", ".example.com", "dev_1.local"]);
+        for bad in ["\"\"", "\".\"", "\"a..b\"", "\"a b\"", "\"*.example.com\"", "\"example.com:80\"", "\"[::1]\""] {
+            let e = load(&format!("[server]\nhosts = [{bad}]\n")).err().expect(bad);
+            assert!(e.contains("is not a host name"), "{bad}: {e}");
+        }
+        let many: Vec<String> = (0..257).map(|i| format!("\"h{i}.example\"")).collect();
+        let e = load(&format!("[server]\nhosts = [{}]\n", many.join(","))).err().expect("257 names");
+        assert!(e.contains("at most 256"), "{e}");
     }
 
     /// Found by the 1.2 audit: slow readers of a streamed page held every worker.

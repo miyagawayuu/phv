@@ -1,0 +1,8 @@
+error: `</script>` after a `<!--` with no `-->` in the script: it ends the script in HTML but not in XHTML or SVG, where the comment goes on; close the comment first
+ --> err_script_comment_end.phv:7:48
+  |
+7 | <script><!--<script></script>var g = <?= $q ?>;</script>-->
+  |                                                ^
+  = note: a template must be read the same way by every browser, with scripting on and off; write it without this
+
+1 error found

@@ -54,6 +54,11 @@ enum Taken {
     TooLarge(JobRow, i64),
     LongName(JobRow, i64),
     Removed(i64),
+    /// An entry of a Redis store that was not a job PHV writes (a key that is
+    /// not a hash, `attempts` that is not a number): removed.
+    Damaged,
+    /// An id of a Redis store whose job was gone: dropped.
+    Gone,
 }
 
 impl Taken {
@@ -110,6 +115,13 @@ pub fn job_take(spec: &DatabaseSpec, ns: Option<&str>, lease_ms: i64) -> Result<
                      bytes a job is taken with: enqueue() did not add it"
                 );
             }
+            Some(Taken::Damaged) => {
+                eprintln!(
+                    "warning: an entry of the job store was removed: it is not a job enqueue() writes (its key is not \
+                     a hash, or its attempts are not a number)"
+                );
+            }
+            Some(Taken::Gone) => {}
         }
     }
     Ok(None)
@@ -145,7 +157,11 @@ fn job_take_once(spec: &DatabaseSpec, ns: Option<&str>, lease_ms: i64) -> Result
                         _ => 0,
                     };
                     if matches!(id, Reply::Nil) {
-                        return Ok(Some(Taken::Removed(number(6))));
+                        return Ok(Some(match number(7) {
+                            0 => Taken::Removed(number(6)),
+                            1 => Taken::Damaged,
+                            _ => Taken::Gone,
+                        }));
                     }
                     let (size, named) = (number(4), number(5));
                     if named > JOB_MAX_NAME {
@@ -1521,6 +1537,130 @@ mod tests {
             assert_eq!((j.id.as_str(), j.state, j.name.len()), (named.as_str(), "failed", 64));
             assert!(j.error.contains(&format!("the name ({} bytes) is over the 64 bytes", 33 << 20)), "{}", j.error);
             remove(&spec, ns, &named);
+        }
+    }
+
+    /// A damaged entry of a Redis store (its key not a hash, its `attempts`
+    /// not a number) is removed before it is leased, and ids whose job is
+    /// gone are passed over at once: the jobs after them run (found by the
+    /// 22nd assessment, G-1: HINCRBY failed after the lease, every lease took
+    /// the entry again, and a job added after 20 of them had not run after
+    /// 900 seconds; each id without a job cost a runner a second).
+    #[test]
+    fn a_damaged_redis_job_entry_does_not_stop_the_queue() {
+        let ns = crate::testing::namespace(0x38);
+        let ns = Some(ns.as_str());
+        for (var, spec) in test_servers() {
+            if var != "PHV_TEST_REDIS_URL" {
+                continue;
+            }
+            while let Some(j) = job_take(&spec, ns, 60_000).unwrap() {
+                job_end(&spec, ns, &j, JobEnd::Done { keyed: false }).unwrap();
+            }
+            let now = now_ms();
+            let p = jobs_prefix(ns);
+            let command = |args: &[&[u8]]| {
+                let (mut conn, until) = job_conn(&spec, ns).unwrap();
+                let SessionConn::Redis(c) = &mut conn else { unreachable!() };
+                c.get().command(args, until, 1 << 20).ok().expect("the Redis command")
+            };
+            let due = format!("{p}due");
+            let mut ids = Vec::new();
+            for (i, attempts) in ["x", "1e5", "-1", "99999999999999999999", ""].iter().enumerate() {
+                let id = format!("bad{i}{}", crate::random_hex(4));
+                let key = format!("{p}job:{id}");
+                command(&[
+                    b"HSET",
+                    key.as_bytes(),
+                    b"name",
+                    b"echo",
+                    b"payload",
+                    b"x",
+                    b"attempts",
+                    attempts.as_bytes(),
+                ]);
+                command(&[b"ZADD", due.as_bytes(), (now - 9000 + i as i64).to_string().as_bytes(), id.as_bytes()]);
+                ids.push(key);
+            }
+            // A key that is not a hash, and 30 ids without a job.
+            let id = format!("str{}", crate::random_hex(4));
+            let key = format!("{p}job:{id}");
+            command(&[b"SET", key.as_bytes(), b"x"]);
+            command(&[b"ZADD", due.as_bytes(), (now - 8000).to_string().as_bytes(), id.as_bytes()]);
+            ids.push(key);
+            for i in 0..30 {
+                let id = format!("gone{i}{}", crate::random_hex(4));
+                command(&[b"ZADD", due.as_bytes(), (now - 7000 + i).to_string().as_bytes(), id.as_bytes()]);
+            }
+            let after = crate::random_hex(16);
+            let cap = JobCap { jobs: 1000, bytes: 1 << 30 };
+            assert_eq!(job_add(&spec, ns, (&after, "echo", "after"), now - 1000, None, cap, None), Ok(Some(())));
+            // Sixteen entries at most per take: the job comes within three.
+            let started = std::time::Instant::now();
+            let mut taken = None;
+            for _ in 0..3 {
+                if let Some(j) = job_take(&spec, ns, 60_000).unwrap() {
+                    taken = Some(j);
+                    break;
+                }
+            }
+            let job = taken.expect("the queue stopped");
+            assert_eq!(job.id, after);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert!(job_end(&spec, ns, &job, JobEnd::Done { keyed: false }).unwrap());
+            for key in &ids {
+                assert!(matches!(command(&[b"EXISTS", key.as_bytes()]), Reply::Int(0)), "{key} was kept");
+            }
+            assert!(matches!(command(&[b"ZCARD", format!("{p}running").as_bytes()]), Reply::Int(0)));
+            assert!(matches!(command(&[b"ZCARD", due.as_bytes()]), Reply::Int(0)));
+        }
+    }
+
+    /// A Redis store's byte count that is not a number is counted again
+    /// from its jobs, and every script goes on (found by the re-attack of
+    /// the 22nd assessment's fixes: `enqueue()` failed for good).
+    #[test]
+    fn a_damaged_redis_job_byte_count_is_counted_again() {
+        let ns = crate::testing::namespace(0x39);
+        let ns = Some(ns.as_str());
+        for (var, spec) in test_servers() {
+            if var != "PHV_TEST_REDIS_URL" {
+                continue;
+            }
+            while let Some(j) = job_take(&spec, ns, 60_000).unwrap() {
+                job_end(&spec, ns, &j, JobEnd::Done { keyed: false }).unwrap();
+            }
+            let p = jobs_prefix(ns);
+            let command = |args: &[&[u8]]| {
+                let (mut conn, until) = job_conn(&spec, ns).unwrap();
+                let SessionConn::Redis(c) = &mut conn else { unreachable!() };
+                c.get().command(args, until, 1 << 20).ok().expect("the Redis command")
+            };
+            let bytes = format!("{p}bytes");
+            let count = || match command(&[b"GET", bytes.as_bytes()]) {
+                Reply::Bulk(b) => String::from_utf8(b).unwrap(),
+                _ => panic!("the byte count is not a string"),
+            };
+            let cap = JobCap { jobs: 1000, bytes: 1 << 30 };
+            let now = now_ms();
+            let first = crate::random_hex(16);
+            assert_eq!(job_add(&spec, ns, (&first, "echo", "12345"), now - 1000, None, cap, None), Ok(Some(())));
+            for damage in [&[b"SET", bytes.as_bytes(), b"notanumber"][..], &[b"SET", bytes.as_bytes(), b"1.5"]] {
+                command(damage);
+                let id = crate::random_hex(16);
+                assert_eq!(job_add(&spec, ns, (&id, "echo", "abc"), now - 500, None, cap, None), Ok(Some(())));
+            }
+            assert_eq!(count(), "11");
+            command(&[b"DEL", bytes.as_bytes()]);
+            command(&[b"HSET", bytes.as_bytes(), b"a", b"b"]);
+            let job = job_take(&spec, ns, 60_000).unwrap().expect("a job");
+            assert_eq!(job.id, first);
+            assert!(job_end(&spec, ns, &job, JobEnd::Done { keyed: false }).unwrap());
+            assert_eq!(count(), "6");
+            while let Some(j) = job_take(&spec, ns, 60_000).unwrap() {
+                job_end(&spec, ns, &j, JobEnd::Done { keyed: false }).unwrap();
+            }
+            assert_eq!(count(), "0");
         }
     }
 }

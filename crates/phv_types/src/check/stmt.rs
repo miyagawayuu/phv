@@ -43,6 +43,7 @@ fn html_inside(h: HExpr, ctx: phv_syntax::ast::EchoContext) -> HExpr {
     let place = match ctx {
         EchoContext::ForeignText(place) => place,
         EchoContext::SelectText => "select",
+        EchoContext::TemplateText => "template",
         EchoContext::RawText(tag) => tag,
         EchoContext::Comment { bogus: false, watched: false } => "comment",
         EchoContext::Comment { bogus: false, watched: true } => "watched comment",

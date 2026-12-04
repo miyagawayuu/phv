@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// connection copies what it is given into its own buffer, so a client that
 /// stops reading holds this much of it, while the rest stays shared (and
 /// counted in the output total) until it is sent.
-const FRAME: usize = 64 << 10;
+pub(crate) const FRAME: usize = 64 << 10;
 
 /// A response body: in memory, or read from a file as it is sent (static files
 /// and `response()->file()`), so large files never sit in memory whole.
@@ -26,8 +26,9 @@ pub enum RespBody {
         left: u64,
         buf: Box<[u8]>,
     },
-    /// Chunks sent as they come (Server-Sent Events), until the sender is dropped.
-    Stream(tokio::sync::mpsc::Receiver<Bytes>),
+    /// Chunks sent as they come (Server-Sent Events), until the sender is
+    /// dropped, or until the stream is cut (`Feed::cut`).
+    Stream(Arc<Feed>),
     /// A page's output sent while it runs (`response()->flush()`). When the
     /// sender is dropped the body ends, or fails if `aborted` was set first
     /// (the page failed or stopped): the client sees a cut response, not a
@@ -39,6 +40,73 @@ pub enum RespBody {
         rest: Bytes,
         progress: Arc<Progress>,
     },
+}
+
+/// What an event stream has handed over and its connection has not taken:
+/// the chunks waiting in the channel, and the rest of the one being sent,
+/// handed to the connection a frame at a time. Shared with the stream, so
+/// that cutting it frees them at once, without the connection: over HTTP/2
+/// one connection carries other visitors' requests (found by the 22nd
+/// assessment, A-5: behind a proxy speaking h2c, one visitor's unread event
+/// stream dropped the connection, and every request on it). The connection
+/// keeps at most the frame it took; the body fails at its next poll, which
+/// resets the stream.
+pub struct Feed {
+    inner: Mutex<FeedInner>,
+}
+
+struct FeedInner {
+    rx: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+    rest: Bytes,
+    cut: bool,
+    /// The connection's waker, to tell it of a cut while it waits for a chunk.
+    waker: Option<std::task::Waker>,
+}
+
+impl Feed {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Arc<Feed> {
+        Arc::new(Feed { inner: Mutex::new(FeedInner { rx: Some(rx), rest: Bytes::new(), cut: false, waker: None }) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FeedInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drops what the stream holds here (its count goes with it), and makes
+    /// the body fail when the connection asks for more.
+    pub fn cut(&self) {
+        let (rx, rest, waker) = {
+            let mut f = self.lock();
+            f.cut = true;
+            (f.rx.take(), std::mem::take(&mut f.rest), f.waker.take())
+        };
+        drop((rx, rest));
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn poll_frame(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let mut f = self.lock();
+        if f.cut {
+            return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::Interrupted, "the event stream was cut"))));
+        }
+        while f.rest.is_empty() {
+            let Some(rx) = f.rx.as_mut() else { return Poll::Ready(None) };
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(b)) => f.rest = b,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => {
+                    f.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+        }
+        // Events come in pieces of at most a frame, each counted until the
+        // connection drops it (`counted_twice_within`).
+        let n = f.rest.len().min(FRAME);
+        Poll::Ready(Some(Ok(Frame::data(f.rest.split_to(n)))))
+    }
 }
 
 /// When the connection last asked a streamed body for more (it had sent what
@@ -98,40 +166,67 @@ impl Drop for Counted {
 /// What one event stream holds unsent, and since when it has held any: a
 /// client that reads keeps getting back to nothing held.
 pub struct Held {
-    state: Mutex<(usize, Instant)>,
+    state: Mutex<HeldState>,
+}
+
+struct HeldState {
+    bytes: usize,
+    since: Instant,
+    /// Raised by `release`: pieces made before it are no longer counted.
+    generation: u64,
 }
 
 impl Held {
     pub fn new() -> Arc<Held> {
-        Arc::new(Held { state: Mutex::new((0, Instant::now())) })
+        Arc::new(Held { state: Mutex::new(HeldState { bytes: 0, since: Instant::now(), generation: 0 }) })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, Instant)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeldState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn add(&self, n: usize) {
+    /// Counts `n` more bytes; the generation the piece belongs to.
+    fn add(&self, n: usize) -> u64 {
         let mut s = self.lock();
-        if s.0 == 0 {
-            s.1 = Instant::now();
+        if s.bytes == 0 {
+            s.since = Instant::now();
         }
-        s.0 += n;
+        s.bytes += n;
+        s.generation
     }
 
-    fn sub(&self, n: usize) {
+    /// A piece of `n` bytes is gone: counted no more, here and in `server`,
+    /// unless `release` already let it go.
+    fn sub(&self, n: usize, generation: u64, server: &AtomicUsize) {
         let mut s = self.lock();
-        s.0 = s.0.saturating_sub(n);
+        if s.generation == generation {
+            s.bytes = s.bytes.saturating_sub(n);
+            server.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Stops counting what the stream still holds, here and in `server`:
+    /// called when the stream is cut, after what waited in its body was
+    /// dropped, for the pieces its connection holds. An HTTP/2 stream given no
+    /// window keeps them until it ends, and they must not keep the events'
+    /// budget full meanwhile (found by the tests of the 22nd assessment's
+    /// fixes); there are at most a few of a frame each.
+    pub fn release(&self, server: &AtomicUsize) {
+        let mut s = self.lock();
+        server.fetch_sub(s.bytes, Ordering::Relaxed);
+        s.bytes = 0;
+        s.generation += 1;
     }
 
     pub fn bytes(&self) -> usize {
-        self.lock().0
+        self.lock().bytes
     }
 
     /// How long it has held output without getting back to nothing (`None`
     /// while it holds nothing).
     pub fn held_for(&self) -> Option<Duration> {
         let s = self.lock();
-        (s.0 > 0).then(|| s.1.elapsed())
+        (s.bytes > 0).then(|| s.since.elapsed())
     }
 }
 
@@ -141,6 +236,7 @@ struct CountedTwice {
     data: Vec<u8>,
     server: Arc<AtomicUsize>,
     held: Arc<Held>,
+    generation: u64,
 }
 
 impl AsRef<[u8]> for CountedTwice {
@@ -151,28 +247,36 @@ impl AsRef<[u8]> for CountedTwice {
 
 impl Drop for CountedTwice {
     fn drop(&mut self) {
-        self.server.fetch_sub(self.data.len(), Ordering::Relaxed);
-        self.held.sub(self.data.len());
+        self.held.sub(self.data.len(), self.generation, &self.server);
     }
 }
 
 /// `data` counted in both `server` and `held` until it has been sent, unless
 /// that would take `server` past `cap`: then nothing is counted and `data` is
 /// given back. The size is added before it is compared, so callers at once
-/// pass `cap` by none.
+/// pass `cap` by none. It comes in pieces of at most `FRAME` bytes, each
+/// counted until it is dropped: a connection holds a piece at a time, so a
+/// cut stream frees the rest at once while what the connection holds stays
+/// counted (an HTTP/2 stream given no window keeps it until the stream ends).
 pub fn counted_twice_within(
     data: Vec<u8>,
     server: &Arc<AtomicUsize>,
     held: &Arc<Held>,
     cap: usize,
-) -> Result<Bytes, Vec<u8>> {
+) -> Result<Vec<Bytes>, Vec<u8>> {
     let len = data.len();
     if server.fetch_add(len, Ordering::Relaxed) + len > cap {
         server.fetch_sub(len, Ordering::Relaxed);
         return Err(data);
     }
-    held.add(len);
-    Ok(Bytes::from_owner(CountedTwice { data, server: server.clone(), held: held.clone() }))
+    let generation = held.add(len);
+    let piece = |data: Vec<u8>| {
+        Bytes::from_owner(CountedTwice { data, server: server.clone(), held: held.clone(), generation })
+    };
+    if len <= FRAME {
+        return Ok(vec![piece(data)]);
+    }
+    Ok(data.chunks(FRAME).map(|c| piece(c.to_vec())).collect())
 }
 
 /// `data` as bytes whose size counts in `total` until the last copy (or
@@ -247,11 +351,7 @@ impl Body for RespBody {
                     Poll::Pending => Poll::Pending,
                 }
             }
-            RespBody::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
-            },
+            RespBody::Stream(feed) => feed.poll_frame(cx),
             RespBody::Chunks { rx, aborted, rest, progress } => {
                 progress.mark();
                 while rest.is_empty() {

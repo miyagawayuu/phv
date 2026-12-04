@@ -28,6 +28,7 @@ pub struct Options {
 
 /// `compile` with `opts`.
 pub fn compile_with(h: &HProgram, sources: &SourceMap, opts: Options) -> Result<Program, Diagnostic> {
+    FOLDED_LEFT.with(|left| left.set(FOLDED_MAX));
     let mut pc = ProgCtx {
         coverage: opts.statement_markers,
         call_counts: opts.call_counts,
@@ -130,7 +131,11 @@ struct ProgCtx {
     /// The pool index of each shared string of the program (by address and
     /// length), so a long constant used many times is hashed once, not at each
     /// use (found by the 1.2.0 audit: 100,000 uses of a 1 MiB constant took 21 s).
-    /// The program, which holds the strings, outlives this.
+    /// The program, which holds the strings, outlives this. Only strings longer
+    /// than `FOLD_STR_MAX` are looked up here: folding and literal merging make
+    /// short-lived strings, never longer than that, and a freed address reused
+    /// by another string of the same length would find the wrong constant
+    /// (22nd assessment, C-2).
     shared_strs: HashMap<(usize, usize), u32>,
     builtins: Vec<String>,
     builtin_ids: HashMap<String, u32>,
@@ -152,6 +157,9 @@ impl ProgCtx {
     }
 
     fn shared_str_const(&mut self, s: &std::rc::Rc<str>) -> u32 {
+        if s.len() <= FOLD_STR_MAX {
+            return self.str_const(s);
+        }
         let key = (s.as_ptr() as usize, s.len());
         if let Some(&i) = self.shared_strs.get(&key) {
             return i;
@@ -2135,8 +2143,37 @@ fn fold(e: &HExpr) -> Option<HConst> {
 
 const FOLD_NODES: usize = 32;
 
+/// The longest string folding or literal merging makes. Longer joins are left
+/// to run time, where the memory limit counts them: without a bound, 2.4 KB of
+/// source joining a 1 MiB constant 400 times took 1.6 GB to compile (22nd
+/// assessment, C-1). Strings this short are looked up in the constant pool by
+/// their text (`ProgCtx::shared_str_const`).
+const FOLD_STR_MAX: usize = 4096;
+
+/// The bytes of strings folding and literal merging may make in one
+/// compilation; past it joins are left to run time (found by the re-attack
+/// of the 22nd assessment's fixes: 240,000 joins of two 2 KiB constants each
+/// made a 4 KiB constant, 2.7 GB to compile 2.4 MB of source).
+const FOLDED_MAX: usize = 4 << 20;
+
+thread_local! {
+    static FOLDED_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(FOLDED_MAX) };
+}
+
+/// Takes `n` bytes of `FOLDED_MAX`; false when they are not left.
+fn take_folded(n: usize) -> bool {
+    FOLDED_LEFT.with(|left| match left.get().checked_sub(n) {
+        Some(rest) => {
+            left.set(rest);
+            true
+        }
+        None => false,
+    })
+}
+
 /// The parts of a concatenation with each run of constant strings joined
-/// (`"a" . "b" . $s` has two parts); None when no run has two.
+/// (`"a" . "b" . $s` has two parts); None when no run has two. A run stops
+/// before it would grow past `FOLD_STR_MAX`; a run of one part is that part.
 fn merge_literals(items: &[HExpr]) -> Option<Vec<HExpr>> {
     let lits: Vec<Option<std::rc::Rc<str>>> = items
         .iter()
@@ -2145,26 +2182,43 @@ fn merge_literals(items: &[HExpr]) -> Option<Vec<HExpr>> {
             _ => None,
         })
         .collect();
-    if !lits.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
+    if !lits.windows(2).any(|w| matches!(w, [Some(a), Some(b)] if a.len() + b.len() <= FOLD_STR_MAX)) {
+        return None;
+    }
+    if !take_folded(lits.iter().flatten().map(|s| s.len()).sum()) {
         return None;
     }
     let mut out: Vec<HExpr> = Vec::with_capacity(items.len());
-    // The run of literals so far: its text, and its first part (for the span and type).
-    let mut run: Option<(String, &HExpr)> = None;
-    let flush = |out: &mut Vec<HExpr>, run: &mut Option<(String, &HExpr)>| {
-        if let Some((text, first)) = run.take() {
-            out.push(HExpr {
-                kind: HExprKind::Const(HConst::Str(text.into())),
-                ty: first.ty.clone(),
-                span: first.span,
-            });
+    // The run of literals so far: its parts, and its first part (for the span and type).
+    type Run<'a> = Option<(Vec<std::rc::Rc<str>>, usize, &'a HExpr)>;
+    let mut run: Run = None;
+    let flush = |out: &mut Vec<HExpr>, run: &mut Run| {
+        if let Some((parts, _, first)) = run.take() {
+            if parts.len() == 1 {
+                out.push(first.clone());
+            } else {
+                out.push(HExpr {
+                    kind: HExprKind::Const(HConst::Str(parts.concat().into())),
+                    ty: first.ty.clone(),
+                    span: first.span,
+                });
+            }
         }
     };
     for (item, lit) in items.iter().zip(lits) {
-        match (lit, &mut run) {
-            (Some(part), Some((text, _))) => text.push_str(&part),
-            (Some(part), None) => run = Some((part.to_string(), item)),
-            (None, _) => {
+        match lit {
+            Some(part) => {
+                if let Some((parts, len, _)) = &mut run {
+                    if *len + part.len() <= FOLD_STR_MAX {
+                        *len += part.len();
+                        parts.push(part);
+                        continue;
+                    }
+                }
+                flush(&mut out, &mut run);
+                run = Some((vec![part.clone()], part.len(), item));
+            }
+            None => {
                 flush(&mut out, &mut run);
                 out.push(item.clone());
             }
@@ -2213,9 +2267,12 @@ fn fold_in(e: &HExpr, budget: &mut usize) -> Option<HConst> {
             let mut out = String::new();
             for item in items {
                 match fold_in(item, budget)? {
-                    HConst::Str(part) => out.push_str(&part),
+                    HConst::Str(part) if out.len() + part.len() <= FOLD_STR_MAX => out.push_str(&part),
                     _ => return None,
                 }
+            }
+            if !take_folded(out.len()) {
+                return None;
             }
             HConst::Str(out.into())
         }

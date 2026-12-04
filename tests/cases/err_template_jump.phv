@@ -20,3 +20,9 @@ foreach ([1] as $i) {
         echo "";
     }
 }
+
+// A template closed and opened again is at its start once more, where a
+// `<col>` changes how browsers read what follows; a jump may not take that
+// past the loop (found by the re-attack of the 22nd assessment's fixes).
+$xs = [1];
+?><template><p><?phv foreach ($xs as $x): ?></template><template><?phv if ($x > 0) { break; } ?><p><?phv endforeach; ?><col></template><?phv

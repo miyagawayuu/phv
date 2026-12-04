@@ -1,0 +1,18 @@
+<?phv
+// Traces of an exception thrown under a chain of frameless `yield from`
+// relays list the relays as frames would be listed, the 50 outermost and the
+// 50 innermost calls (22nd assessment, D-2: built from the calls kept only).
+function leaf(int $n): Generator<int, int> {
+    yield 1;
+    if ($n > 0) { throw new Exception("deep"); }
+}
+function g(int $d, int $n): Generator<int, int> {
+    if ($d == 0) { yield from leaf($n); } else { yield from g($d - 1, $n); }
+}
+function run(int $d): void {
+    foreach (g($d, 1) as $v) { echo $v, "\n"; }
+}
+foreach ([3, 49, 50, 51, 99, 100, 101, 300] as $d) {
+    try { run($d); } catch (Exception $e) { echo $d, ": ", $e->getTraceAsString(), "\n"; }
+}
+run(120);

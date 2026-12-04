@@ -86,7 +86,7 @@ error: only `json_html()` values and numbers can be inserted into `<script>`
 error: values cannot be inserted inside a JavaScript string, template literal, comment or regular expression
   --> err_context.phv:18:42
    |
-18 | <script><!--<script></script>var g = <?= $q ?>;</script>-->
+18 | <script><!--<script></script>var g = <?= $q ?>;--></script>
    |                                          ^^
    = note: insert the value where an expression goes, outside the quotes: `const message = <?= json_html($value) ?>;`
 

@@ -104,6 +104,13 @@ function renderDoc(markdown, lang) {
       // (found by the 1.0 audit: a change to the docs could add a redirect
       // or an overlay). Markup belongs in code blocks.
       html({ text }) {
+        // `phv doc --format md` writes code as escaped text in `<pre lang="phv">`
+        // (any Markdown reads that as code): shown highlighted, as a code block.
+        const pre = /^<pre lang="phv">\n([^<]*)\n<\/pre>\s*$/.exec(text);
+        if (pre) {
+          const unescaped = pre[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+          return code(unescaped, "phv");
+        }
         return escape(text);
       },
       link({ href, title, tokens }) {

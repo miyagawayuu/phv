@@ -1,24 +1,32 @@
 //! Request counters shared by every request in the process, for
 //! `rate_limit()` and the server's per-client limit. Each (key, window) pair
 //! counts hits in a fixed window. The table is bounded; when it is full, a
-//! tenth of it is freed: expired windows go first, then windows that are not
-//! at their limit (oldest first), and only then limited ones, those whose
-//! window ends soonest first. No key is ever refused for lack of room.
+//! tenth of it is freed: expired windows go first, then the windows with the
+//! fewest hits; at as many hits those not at their limit (a flood of fresh
+//! keys does not lift a limit of one), then those that end soonest. No key
+//! is ever refused for lack of room.
 //!
-//! So a limited window is lost only when nothing in the table has expired,
-//! fewer than a tenth of its windows are not limited, and about nine tenths
-//! of the table (90,000 windows) are limited windows that end after it:
-//! lifting one limit takes that many keys taken to their limit after it,
-//! each time. Which limited windows go first is a choice between two
-//! attackers, since a table of limited windows only has to give one up:
-//! the oldest first (before 1.2.1) let a flood lift a limit set before it,
-//! at the price of a table's worth of keys; the newest first (1.2.1 to
-//! 1.3.2, the 18th audit) kept every limit set before a flood, and gave up
-//! a limit just reached in a full table for the next key, a tenth of the
-//! table's worth of keys for each limit lifted (found by the re-attack of
-//! the 21st assessment's fixes, which had copied the rule to the shared
-//! store: there it cost one request). The window that ends soonest is the
-//! one whose loss lifts the least; among windows of one length it is the
+//! Giving up a window gives its visitor back the hits it counted, whether it
+//! was at its limit or not, so the windows that count least go first. A
+//! flood's keys have a hit each: to push out a window that counted four
+//! guesses, a flood has to bring about nine tenths of the table (90,000
+//! windows) to four hits or more, about 360,000 requests for four guesses.
+//! Before, windows not at their limit went first, the oldest of them (found
+//! by the 22nd assessment, G-4: a count one short of its limit went at the
+//! next eviction, so four guesses, 10,001 fresh keys and four more guesses
+//! got past a limit of five), and the first fix, which took those by how
+//! far they were from their limit, still did when the flood's keys were at
+//! a limit of one (the re-attack of its fixes).
+//!
+//! Among windows of as many hits, the one that ends soonest lifts the least.
+//! Which limited windows go first is a choice between two attackers: the
+//! oldest first (before 1.2.1) let a flood lift a limit set before it, at the
+//! price of a table's worth of keys; the newest first (1.2.1 to 1.3.2, the
+//! 18th audit) kept every limit set before a flood, and gave up a limit just
+//! reached in a full table for the next key, a tenth of the table's worth of
+//! keys for each limit lifted (found by the re-attack of the 21st
+//! assessment's fixes, which had copied the rule to the shared store: there
+//! it cost one request). Among windows of one length the soonest end is the
 //! oldest, and a flood through a short window gives up its own.
 //!
 //! The table is split by key into `SHARDS` maps, each under a lock of its
@@ -110,20 +118,19 @@ impl Table {
         let len: usize = shards.iter().map(|t| t.len()).sum();
         let target = MAX_KEYS * 9 / 10;
         if len > target {
-            // Not-limited before limited; the not-limited by their start
-            // (oldest first), the limited by their end (soonest first).
-            let mut order: Vec<(bool, Instant, TableKey)> = shards
+            // The fewest hits first (what giving one up gives back); at as
+            // many, those not at their limit, then the soonest end.
+            let mut order: Vec<(u32, bool, Instant, TableKey)> = shards
                 .iter()
                 .flat_map(|t| {
                     t.iter().map(|(k, w)| {
-                        let limited = w.hits >= w.max;
-                        let at = if limited { w.start.checked_add(w.length).unwrap_or(w.start) } else { w.start };
-                        (limited, at, k.clone())
+                        let end = w.start.checked_add(w.length).unwrap_or(w.start);
+                        (w.hits, w.hits >= w.max, end, k.clone())
                     })
                 })
                 .collect();
-            order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            for (_, _, k) in order.into_iter().take(len - target) {
+            order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            for (_, _, _, k) in order.into_iter().take(len - target) {
                 shards[self.shard_of(&k.0)].remove(&k);
             }
         }
@@ -420,6 +427,40 @@ mod tests {
             assert!(hit(&fresh(i), 1, day));
         }
         assert_eq!(retry_after(target, day), 0, "the bound of the table");
+    }
+
+    /// A count short of its limit is not given up before the windows with
+    /// fewer of their hits (found by the 22nd assessment, G-4: four guesses
+    /// of five, 10,001 fresh keys, and the next eviction dropped the count,
+    /// so four more guesses were allowed).
+    #[test]
+    fn a_count_near_its_limit_outlasts_a_flood_of_fresh_keys() {
+        let _serial = serial();
+        let day = Duration::from_secs(86_400);
+        let victim = "test:near-limit-victim";
+        for _ in 0..4 {
+            assert!(hit(victim, 5, day));
+        }
+        // Two tables' worth of fresh keys, each with one hit of five.
+        for i in 0..2 * MAX_KEYS {
+            hit(&format!("test:near-limit-fresh-{i}"), 5, day);
+        }
+        assert!(exact_len() <= MAX_KEYS);
+        assert!(hit(victim, 5, day), "the fifth guess");
+        assert!(!hit(victim, 5, day), "a count one short of its limit was dropped by fresh keys");
+        // The same through keys at a limit of one, at their limit at once
+        // (the re-attack of the first fix: the count was then the only window
+        // not at its limit, and went first).
+        let other = "test:near-limit-other";
+        for _ in 0..4 {
+            assert!(hit(other, 5, day));
+        }
+        for i in 0..2 * MAX_KEYS {
+            hit(&format!("test:near-limit-one-{i}"), 1, day);
+        }
+        assert!(exact_len() <= MAX_KEYS);
+        assert!(hit(other, 5, day), "the fifth guess");
+        assert!(!hit(other, 5, day), "a count one short of its limit was dropped by keys at a limit of one");
     }
 
     /// A limit set before a flood of limited windows outlasts the first

@@ -122,6 +122,12 @@ pub enum EchoContext {
     /// called here may not write output (their HTML was checked outside a
     /// `<select>`; found by the 19th assessment).
     SelectText,
+    /// Element content inside a `<template>` that holds nothing yet but text
+    /// and head elements: a `<col>` there makes browsers ignore the start tags
+    /// that follow (`htmlctx::HtmlTracker::templates`), so `Html` inserted
+    /// here may hold none, and functions called here may not write output
+    /// (found by the 22nd assessment, E-1).
+    TemplateText,
     /// A quoted attribute value.
     Attr,
     /// The start of a quoted URL attribute (`href="<?= ?>"`).

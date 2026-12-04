@@ -21,16 +21,16 @@
 
 std.http — the current request, the response and the session.
 
-```phv
+<pre lang="phv">
 import std.http.{request, response, session};
-$name = request()->query("name") ?? "world";
-```
+$name = request()-&gt;query(&quot;name&quot;) ?? &quot;world&quot;;
+</pre>
 
 ### class UploadedFile
 
-```phv
+<pre lang="phv">
 class UploadedFile
-```
+</pre>
 
 - `public readonly int $index` — Its place among the request's files (`Image::fromUpload()` of std.image reads it by it).
 - `public readonly string $field`
@@ -43,9 +43,9 @@ class UploadedFile
 
 ### class Request
 
-```phv
+<pre lang="phv">
 class Request
-```
+</pre>
 
 - `public readonly string $method`
 - `public readonly string $path`
@@ -71,9 +71,9 @@ class Request
 
 ### class Response
 
-```phv
+<pre lang="phv">
 class Response
-```
+</pre>
 
 - `public function status(int $code): Response`
 - `public function header(string $name, string $value): Response` — Sets a response header. Line breaks in values are rejected.
@@ -88,9 +88,9 @@ class Response
 
 ### class Session
 
-```phv
+<pre lang="phv">
 class Session
-```
+</pre>
 
 The visitor's session, stored on the server. Values are strings; use
 json_encode / json_decode for structured data. Call regenerate() after login.
@@ -106,15 +106,15 @@ json_encode / json_decode for structured data. Call regenerate() after login.
 
 ### function request
 
-```phv
+<pre lang="phv">
 function request(): Request
-```
+</pre>
 
 ### class Locals
 
-```phv
+<pre lang="phv">
 class Locals
-```
+</pre>
 
 Values that `_middleware.phv` passes on to the page of the same request,
 such as the signed-in user's id. They last for one request.
@@ -126,27 +126,27 @@ such as the signed-in user's id. They last for one request.
 
 ### function locals
 
-```phv
+<pre lang="phv">
 function locals(): Locals
-```
+</pre>
 
 ### function response
 
-```phv
+<pre lang="phv">
 function response(): Response
-```
+</pre>
 
 ### function session
 
-```phv
+<pre lang="phv">
 function session(): Session
-```
+</pre>
 
 ### function request_id
 
-```phv
+<pre lang="phv">
 function request_id(): ?string
-```
+</pre>
 
 The id of this request, with `[server] request_ids = true` in phv.toml
 (otherwise null). The server sends it in the `X-Request-Id` header, writes
@@ -158,24 +158,24 @@ it in the JSON access log and adds it to the lines of `log_info()`,
 
 std.db — SQLite databases, database servers named in phv.toml, and Redis.
 
-```phv
+<pre lang="phv">
 import std.db.Database;
-$db = Database::open("data/app.db");      // needs [permissions].write = ["data/"]
-$db = Database::connect("main");          // PostgreSQL / MySQL from [databases.main]
-$db->execute(sql"INSERT INTO posts (title) VALUES ({$title})");
-foreach ($db->query(sql"SELECT id, title FROM posts WHERE id > {$min}") as $row) {
-echo $row->int("id"), " ", $row->string("title");
+$db = Database::open(&quot;data/app.db&quot;);      // needs [permissions].write = [&quot;data/&quot;]
+$db = Database::connect(&quot;main&quot;);          // PostgreSQL / MySQL from [databases.main]
+$db-&gt;execute(sql&quot;INSERT INTO posts (title) VALUES ({$title})&quot;);
+foreach ($db-&gt;query(sql&quot;SELECT id, title FROM posts WHERE id &gt; {$min}&quot;) as $row) {
+echo $row-&gt;int(&quot;id&quot;), &quot; &quot;, $row-&gt;string(&quot;title&quot;);
 }
-```
+</pre>
 
 
 Values written inside `sql"..."` are always sent as bound parameters.
 
 ### class Row
 
-```phv
+<pre lang="phv">
 class Row
-```
+</pre>
 
 - `public function get(string $column): any`
 - `public function has(string $column): bool`
@@ -187,9 +187,9 @@ class Row
 
 ### class Database
 
-```phv
+<pre lang="phv">
 class Database
-```
+</pre>
 
 - `public static function open(string $path): Database` — Opens (or creates) a database file, or ":memory:".
 - `public static function connect(string $name): Database` — Connects to the PostgreSQL or MySQL server named `[databases.<name>]` in phv.toml.
@@ -204,9 +204,9 @@ class Database
 
 ### class Redis
 
-```phv
+<pre lang="phv">
 class Redis
-```
+</pre>
 
 A Redis server named `[databases.<name>]` in phv.toml.
 
@@ -236,9 +236,9 @@ A Redis server named `[databases.<name>]` in phv.toml.
 
 ### class RedisPipeline
 
-```phv
+<pre lang="phv">
 class RedisPipeline
-```
+</pre>
 
 Commands queued to be sent to Redis together, from `Redis::pipeline()`:
 one round trip instead of one per command.
@@ -277,27 +277,27 @@ other clients' commands may run between its commands.
 
 std.net — WebSocket servers and HTTP services named in phv.toml.
 
-```phv
+<pre lang="phv">
 import std.net.{HttpClient, WebSocket};
-```
+</pre>
 
 
-```phv
-$api = HttpClient::connect("weather");  // [http.weather] in phv.toml
-$res = $api->get("/forecast", ["city" => "Tokyo"]);
-if ($res->ok()) {
-$data = $res->json();
+<pre lang="phv">
+$api = HttpClient::connect(&quot;weather&quot;);  // [http.weather] in phv.toml
+$res = $api-&gt;get(&quot;/forecast&quot;, [&quot;city&quot; =&gt; &quot;Tokyo&quot;]);
+if ($res-&gt;ok()) {
+$data = $res-&gt;json();
 }
-$res = $api->postJson("/reports", ["city" => "Tokyo", "temp" => 21]);
-```
+$res = $api-&gt;postJson(&quot;/reports&quot;, [&quot;city&quot; =&gt; &quot;Tokyo&quot;, &quot;temp&quot; =&gt; 21]);
+</pre>
 
 
-```phv
-$ws = WebSocket::connect("game");       // [websockets.game] in phv.toml
-$ws->send("hello");
-$reply = $ws->receive(5.0);             // ?string: null when nothing arrives within 5 seconds
-$ws->close();
-```
+<pre lang="phv">
+$ws = WebSocket::connect(&quot;game&quot;);       // [websockets.game] in phv.toml
+$ws-&gt;send(&quot;hello&quot;);
+$reply = $ws-&gt;receive(5.0);             // ?string: null when nothing arrives within 5 seconds
+$ws-&gt;close();
+</pre>
 
 
 Each WebSocket::connect() opens a new connection, closed by close() or when the script ends.
@@ -306,9 +306,9 @@ Network failures and a server closing the connection raise NetworkError.
 
 ### class HttpResponse
 
-```phv
+<pre lang="phv">
 class HttpResponse
-```
+</pre>
 
 - `public readonly int $status`
 - `public readonly map<string, string> $headers`
@@ -320,9 +320,9 @@ class HttpResponse
 
 ### class HttpClient
 
-```phv
+<pre lang="phv">
 class HttpClient
-```
+</pre>
 
 An HTTP service named `[http.<name>]` in phv.toml. Paths are added to its base URL.
 
@@ -343,9 +343,9 @@ An HTTP service named `[http.<name>]` in phv.toml. Paths are added to its base U
 
 ### class WebSocket
 
-```phv
+<pre lang="phv">
 class WebSocket
-```
+</pre>
 
 - `public static function connect(string $name): WebSocket` — Connects to the server named `[websockets.<name>]` in phv.toml.
 - `public function send(string $text): void` — Sends one text message.
@@ -357,18 +357,18 @@ class WebSocket
 
 std.async — waiting for work started by the *Async methods of std.net and std.db.
 
-```phv
+<pre lang="phv">
 import std.async.{await, await_all};
 import std.net.HttpClient;
-```
+</pre>
 
 
-```phv
-$api = HttpClient::connect("weather");
-$today = $api->getAsync("/today");        // sent now
-$tomorrow = $api->getAsync("/tomorrow");  // sent at the same time
-echo await($today)->status, " ", await($tomorrow)->status;
-```
+<pre lang="phv">
+$api = HttpClient::connect(&quot;weather&quot;);
+$today = $api-&gt;getAsync(&quot;/today&quot;);        // sent now
+$tomorrow = $api-&gt;getAsync(&quot;/tomorrow&quot;);  // sent at the same time
+echo await($today)-&gt;status, &quot; &quot;, await($tomorrow)-&gt;status;
+</pre>
 
 
 The work runs while the script goes on, and must finish within the script's
@@ -376,9 +376,9 @@ time limit. A script can have 16 operations running at once.
 
 ### class Future
 
-```phv
-class Future<T>
-```
+<pre lang="phv">
+class Future&lt;T&gt;
+</pre>
 
 A result that may not be there yet.
 
@@ -386,17 +386,17 @@ A result that may not be there yet.
 
 ### function await
 
-```phv
-function await<T>(Future<T> $f): T
-```
+<pre lang="phv">
+function await&lt;T&gt;(Future&lt;T&gt; $f): T
+</pre>
 
 Waits for `$f` and returns its result (or throws its error).
 
 ### function await_all
 
-```phv
-function await_all<T>(list<Future<T>> $fs): list<T>
-```
+<pre lang="phv">
+function await_all&lt;T&gt;(list&lt;Future&lt;T&gt;&gt; $fs): list&lt;T&gt;
+</pre>
 
 Waits for each of `$fs` (they run at the same time) and returns their results in order.
 
@@ -405,16 +405,16 @@ Waits for each of `$fs` (they run at the same time) and returns their results in
 
 std.validate — checks form fields and collects messages for each field.
 
-```phv
+<pre lang="phv">
 import std.validate.Validator;
-$v = new Validator(request()->formParams);
-$v->required("name")->maxLength("name", 50);
-$v->required("email")->email("email");
-$v->int("age", min: 0, max: 150);
-if ($v->fails()) {
-$errors = $v->errors();   // map<string, list<string>>
+$v = new Validator(request()-&gt;formParams);
+$v-&gt;required(&quot;name&quot;)-&gt;maxLength(&quot;name&quot;, 50);
+$v-&gt;required(&quot;email&quot;)-&gt;email(&quot;email&quot;);
+$v-&gt;int(&quot;age&quot;, min: 0, max: 150);
+if ($v-&gt;fails()) {
+$errors = $v-&gt;errors();   // map&lt;string, list&lt;string&gt;&gt;
 }
-```
+</pre>
 
 
 A rule other than `required` passes when the field is missing or empty, so
@@ -422,9 +422,9 @@ optional fields only need the rules for their format. Values are trimmed.
 
 ### class Validator
 
-```phv
+<pre lang="phv">
 class Validator
-```
+</pre>
 
 - `public function value(string $field): ?string` — The field's value with spaces trimmed, or null when it is missing or empty.
 - `public function add(string $field, string $message): Validator` — Adds a message for a field (for checks of your own).
@@ -445,9 +445,9 @@ class Validator
 
 ### function is_email
 
-```phv
+<pre lang="phv">
 function is_email(string $s): bool
-```
+</pre>
 
 Whether `$s` looks like an email address (a practical check, not RFC 5322).
 
@@ -456,21 +456,21 @@ Whether `$s` looks like an email address (a practical check, not RFC 5322).
 
 std.mail — sends mail through a server named in phv.toml.
 
-```phv
+<pre lang="phv">
 [mail.default]
-url_env = "SMTP_URL"                 # smtps://user:pass@smtp.example.com
-from = "Example <noreply@example.com>"
-```
+url_env = &quot;SMTP_URL&quot;                 # smtps://user:pass@smtp.example.com
+from = &quot;Example &lt;noreply@example.com&gt;&quot;
+</pre>
 
 
-```phv
+<pre lang="phv">
 import std.mail.Mail;
 Mail::to($email)
-->subject("Welcome")
-->text("Thanks for signing up.")
-->html(render("views/mail/welcome.phv.html", name: $name))
-->send();
-```
+-&gt;subject(&quot;Welcome&quot;)
+-&gt;text(&quot;Thanks for signing up.&quot;)
+-&gt;html(render(&quot;views/mail/welcome.phv.html&quot;, name: $name))
+-&gt;send();
+</pre>
 
 
 Sending waits for the server (up to the script's time limit, at most 30
@@ -478,9 +478,9 @@ seconds) and throws NetworkError if it fails.
 
 ### class Mail
 
-```phv
+<pre lang="phv">
 class Mail
-```
+</pre>
 
 - `public static function to(string $address): Mail` — A message to one address; add more with `also()`.
 - `public function also(string $address): Mail` — Another recipient (each sees every address in `To`).
@@ -498,25 +498,25 @@ network or a running server. Pages run as they do under `phv serve`
 (routes, middleware, sessions, error pages), except that forms need no CSRF
 token.
 
-```phv
+<pre lang="phv">
 import std.testing.TestClient;
-```
+</pre>
 
 
-```phv
+<pre lang="phv">
 function test_home(): void {
 $client = new TestClient();
-$r = $client->get("/posts/1");
-assert_eq($r->status, 200);
-assert($r->body->contains("Hello"));
+$r = $client-&gt;get(&quot;/posts/1&quot;);
+assert_eq($r-&gt;status, 200);
+assert($r-&gt;body-&gt;contains(&quot;Hello&quot;));
 }
-```
+</pre>
 
 ### class TestResponse
 
-```phv
+<pre lang="phv">
 class TestResponse
-```
+</pre>
 
 - `public readonly int $status`
 - `public readonly string $body`
@@ -529,9 +529,9 @@ class TestResponse
 
 ### class TestClient
 
-```phv
+<pre lang="phv">
 class TestClient
-```
+</pre>
 
 Sends requests to the site and keeps the cookies it sets, like a browser,
 so a test can sign in and then open pages that need it.
@@ -551,11 +551,11 @@ pattern, and one that could not end within the time limit is refused before
 it starts (RuntimeException), so patterns and texts from visitors cannot
 hold a page past its limits.
 
-```phv
+<pre lang="phv">
 import std.regex.Regex;
 $date = new Regex('^(\d{4})-(\d{2})-(\d{2})$');   // single quotes keep backslashes
-$parts = $date->match("2026-11-05");              // ["2026-11-05", "2026", "11", "05"]
-```
+$parts = $date-&gt;match(&quot;2026-11-05&quot;);              // [&quot;2026-11-05&quot;, &quot;2026&quot;, &quot;11&quot;, &quot;05&quot;]
+</pre>
 
 
 The syntax is Rust's `regex` crate: (?i) for no case, (?&lt;name>...) for a
@@ -564,9 +564,9 @@ back-references.
 
 ### class Regex
 
-```phv
+<pre lang="phv">
 class Regex
-```
+</pre>
 
 - `public readonly string $pattern`
 - `public function __construct(public readonly string $pattern)` — Compiles the pattern; throws ValueError if it is not valid.
@@ -584,13 +584,13 @@ class Regex
 
 std.time — instants in time zones, and durations.
 
-```phv
+<pre lang="phv">
 import std.time.{DateTime, Duration};
-$meeting = DateTime::of(2026, 11, 5, 10, 0, 0, "Asia/Tokyo");
-echo $meeting->inZone("Europe/Berlin")->format("Y-m-d H:i T");
-$later = $meeting->plus(Duration::hours(36))->addMonths(1);
-echo $later->diff($meeting)->totalHours();
-```
+$meeting = DateTime::of(2026, 11, 5, 10, 0, 0, &quot;Asia/Tokyo&quot;);
+echo $meeting-&gt;inZone(&quot;Europe/Berlin&quot;)-&gt;format(&quot;Y-m-d H:i T&quot;);
+$later = $meeting-&gt;plus(Duration::hours(36))-&gt;addMonths(1);
+echo $later-&gt;diff($meeting)-&gt;totalHours();
+</pre>
 
 
 Zones are IANA names ("Asia/Tokyo", "America/New_York", "UTC"). A local time
@@ -599,9 +599,9 @@ happen when clocks go forward is moved past the gap.
 
 ### class Duration
 
-```phv
+<pre lang="phv">
 class Duration
-```
+</pre>
 
 - `public readonly int $seconds`
 - `public static function seconds(int $n): Duration`
@@ -618,9 +618,9 @@ class Duration
 
 ### class DateTime
 
-```phv
+<pre lang="phv">
 class DateTime
-```
+</pre>
 
 - `public readonly int $timestamp`
 - `public readonly string $zone`
@@ -660,21 +660,21 @@ once for each event: when a connection opens, for each text message, and when
 it closes. Nothing is kept between runs except the connection's values
 (`get()` / `set()`) and the topics it joined.
 
-```phv
+<pre lang="phv">
 import std.ws.{socket, publish, WsEvent};
 $ws = socket();
-if ($ws->event == WsEvent::Open) {
-$ws->join("lobby");
-} elseif ($ws->event == WsEvent::Message) {
-publish("lobby", $ws->message());
+if ($ws-&gt;event == WsEvent::Open) {
+$ws-&gt;join(&quot;lobby&quot;);
+} elseif ($ws-&gt;event == WsEvent::Message) {
+publish(&quot;lobby&quot;, $ws-&gt;message());
 }
-```
+</pre>
 
 ### enum WsEvent
 
-```phv
+<pre lang="phv">
 enum WsEvent
-```
+</pre>
 
 - `case Open` — The connection is being opened. A status other than 200 refuses it.
 - `case Message` — A text message arrived (`message()`).
@@ -682,9 +682,9 @@ enum WsEvent
 
 ### class Socket
 
-```phv
+<pre lang="phv">
 class Socket
-```
+</pre>
 
 - `public readonly WsEvent $event`
 - `public readonly string $id` — The connection's id: random, the same for all its events.
@@ -700,17 +700,17 @@ class Socket
 
 ### function socket
 
-```phv
+<pre lang="phv">
 function socket(): Socket
-```
+</pre>
 
 The connection this script runs for. Only in `public/*.ws.phv`.
 
 ### function publish
 
-```phv
+<pre lang="phv">
 function publish(string $topic, string $text): void
-```
+</pre>
 
 Sends `text` to every connection that joined `topic`, after the script
 ends: those of this server process, and with `[server] publish_store` those
@@ -727,23 +727,23 @@ jobs and run them, outside any request, each with its own time and memory
 limits. A job that throws is run again later, up to `[jobs] max_attempts`
 times.
 
-```phv
+<pre lang="phv">
 import std.jobs.enqueue;
-enqueue("send_welcome", json_encode(["user" => $id]));
-```
+enqueue(&quot;send_welcome&quot;, json_encode([&quot;user&quot; =&gt; $id]));
+</pre>
 
 
-```phv
+<pre lang="phv">
 // jobs/send_welcome.phv
 import std.jobs.job;
-$data = json_decode(job()->payload);
-```
+$data = json_decode(job()-&gt;payload);
+</pre>
 
 ### class Job
 
-```phv
+<pre lang="phv">
 class Job
-```
+</pre>
 
 The job a script of the jobs directory runs for.
 
@@ -755,9 +755,9 @@ The job a script of the jobs directory runs for.
 
 ### function enqueue
 
-```phv
-function enqueue(string $job, string $payload = "", int $delay = 0, ?string $key = null): ?string
-```
+<pre lang="phv">
+function enqueue(string $job, string $payload = &quot;&quot;, int $delay = 0, ?string $key = null): ?string
+</pre>
 
 Adds a job: the script `<name>.phv` of `[jobs] dir` runs with `payload`
 (at most 64 KB; JSON is handy), `delay` seconds from now at the earliest
@@ -770,9 +770,9 @@ MySQL), the job is added only if the transaction commits.
 
 ### function job
 
-```phv
+<pre lang="phv">
 function job(): Job
-```
+</pre>
 
 The job this script runs for. Only in a job.
 
@@ -781,23 +781,23 @@ The job this script runs for. Only in a job.
 
 std.jwt — JSON Web Tokens signed with RS256, ES256, EdDSA or HS256, and key sets (JWKS).
 
-```phv
+<pre lang="phv">
 import std.jwt.{JwtKey, KeySet};
-```
+</pre>
 
 
-```phv
-$key = JwtKey::fromPem(getenv("JWT_PRIVATE_KEY") ?? "", "2026-11");   // signs and verifies
-$token = $key->sign(["sub" => "7", "exp" => time() + 3600]);
-$claims = $key->verify($token);            // ?map<string, any>
-echo $key->publicJwk();                    // the public key, for others to verify with
-```
+<pre lang="phv">
+$key = JwtKey::fromPem(getenv(&quot;JWT_PRIVATE_KEY&quot;) ?? &quot;&quot;, &quot;2026-11&quot;);   // signs and verifies
+$token = $key-&gt;sign([&quot;sub&quot; =&gt; &quot;7&quot;, &quot;exp&quot; =&gt; time() + 3600]);
+$claims = $key-&gt;verify($token);            // ?map&lt;string, any&gt;
+echo $key-&gt;publicJwk();                    // the public key, for others to verify with
+</pre>
 
 
-```phv
-$keys = KeySet::fetch("auth", "/.well-known/jwks.json");   // [http.auth] in phv.toml
-$claims = $keys->verify($token, issuer: "https://auth.example.com/", audience: "my-api");
-```
+<pre lang="phv">
+$keys = KeySet::fetch(&quot;auth&quot;, &quot;/.well-known/jwks.json&quot;);   // [http.auth] in phv.toml
+$claims = $keys-&gt;verify($token, issuer: &quot;https://auth.example.com/&quot;, audience: &quot;my-api&quot;);
+</pre>
 
 
 A key's type decides its algorithm: RSA keys sign with RS256, P-256 keys with ES256,
@@ -806,9 +806,9 @@ algorithm its header names, so a token cannot choose another kind of key, or `no
 
 ### abstract class Verifier
 
-```phv
+<pre lang="phv">
 abstract class Verifier
-```
+</pre>
 
 Something that verifies tokens: a `JwtKey` or a `KeySet`.
 
@@ -816,9 +816,9 @@ Something that verifies tokens: a `JwtKey` or a `KeySet`.
 
 ### class JwtKey
 
-```phv
+<pre lang="phv">
 final class JwtKey extends Verifier
-```
+</pre>
 
 One key: private (signs and verifies), public (verifies) or a secret (HS256).
 
@@ -833,9 +833,9 @@ One key: private (signs and verifies), public (verifies) or a secret (HS256).
 
 ### class KeySet
 
-```phv
+<pre lang="phv">
 final class KeySet extends Verifier
-```
+</pre>
 
 Several keys, such as the JWKS an identity provider publishes.
 
@@ -849,28 +849,28 @@ Several keys, such as the JWKS an identity provider publishes.
 
 std.oauth — sign-in with OAuth 2.0 and OpenID Connect (`[oauth.<name>]` in phv.toml).
 
-```phv
+<pre lang="phv">
 // public/login/google.phv: send the visitor to the provider
 import std.oauth.OAuth;
-OAuth::provider("google")->redirect();
-```
+OAuth::provider(&quot;google&quot;)-&gt;redirect();
+</pre>
 
 
-```phv
+<pre lang="phv">
 // public/auth/google.phv: the redirect URI, where the provider sends the visitor back
 import std.http.{response, session};
 import std.oauth.{OAuth, OAuthError};
 try {
-$signIn = OAuth::provider("google")->callback();
+$signIn = OAuth::provider(&quot;google&quot;)-&gt;callback();
 } catch (OAuthError $e) {
-response()->status(400);
-echo "Sign-in failed: ", $e->getMessage();
+response()-&gt;status(400);
+echo &quot;Sign-in failed: &quot;, $e-&gt;getMessage();
 return;
 }
-session()->regenerate();
-session()->set("user", $signIn->subject() ?? "");
-response()->redirect("/");
-```
+session()-&gt;regenerate();
+session()-&gt;set(&quot;user&quot;, $signIn-&gt;subject() ?? &quot;&quot;);
+response()-&gt;redirect(&quot;/&quot;);
+</pre>
 
 
 The authorization code flow with PKCE: the state, the nonce and the code verifier are
@@ -880,9 +880,9 @@ issuer, audience, nonce and expiry are checked before callback() returns.
 
 ### class OAuthError
 
-```phv
+<pre lang="phv">
 class OAuthError extends Exception
-```
+</pre>
 
 A sign-in that failed: the visitor refused it, it expired, or the provider's answer was not valid.
 
@@ -891,9 +891,9 @@ A sign-in that failed: the visitor refused it, it expired, or the provider's ans
 
 ### class SignIn
 
-```phv
+<pre lang="phv">
 class SignIn
-```
+</pre>
 
 A finished sign-in.
 
@@ -911,9 +911,9 @@ A finished sign-in.
 
 ### class OAuth
 
-```phv
+<pre lang="phv">
 class OAuth
-```
+</pre>
 
 A sign-in provider named `[oauth.<name>]` in phv.toml.
 
@@ -927,26 +927,26 @@ A sign-in provider named `[oauth.<name>]` in phv.toml.
 
 std.orm — entities: classes whose objects are the rows of a table (std.db).
 
-```phv
+<pre lang="phv">
 import std.db.Database;
 import std.orm.Repo;
-#[Table("users")]
+#[Table(&quot;users&quot;)]
 class User {
 public ?int $id = null;          // the key; null until insert(), which the database makes it in
-public string $name = "";
-#[Column("email_address")]
-public string $email = "";
+public string $name = &quot;&quot;;
+#[Column(&quot;email_address&quot;)]
+public string $email = &quot;&quot;;
 }
-$users = new Repo<User>(Database::connect("main"));
+$users = new Repo&lt;User&gt;(Database::connect(&quot;main&quot;));
 $u = new User();
-$u->name = "Ann";
-$users->insert($u);                              // sets $u->id
-$found = $users->find(1);                        // ?User
-$page = $users->findBy(sql"name LIKE {$q}", orderBy: "name", limit: 20);
-$u->name = "Anna";
-$users->update($u);                              // writes the columns that changed
-$users->delete($u);
-```
+$u-&gt;name = &quot;Ann&quot;;
+$users-&gt;insert($u);                              // sets $u-&gt;id
+$found = $users-&gt;find(1);                        // ?User
+$page = $users-&gt;findBy(sql&quot;name LIKE {$q}&quot;, orderBy: &quot;name&quot;, limit: 20);
+$u-&gt;name = &quot;Anna&quot;;
+$users-&gt;update($u);                              // writes the columns that changed
+$users-&gt;delete($u);
+</pre>
 
 
 Table and column names come only from the class and its annotations, and
@@ -954,9 +954,9 @@ values are always bound parameters.
 
 ### class Repo
 
-```phv
-final class Repo<T>
-```
+<pre lang="phv">
+final class Repo&lt;T&gt;
+</pre>
 
 The rows of a table as objects of the entity class `T`: a class marked
 `#[Table("name")]` whose public properties are the table's columns (named
@@ -990,12 +990,12 @@ at the latest).
 std.i18n — translations: the messages of the project's catalogs in the
 request's language, plurals, and numbers and dates as a language writes them.
 
-```phv
+<pre lang="phv">
 import std.i18n.{t, tn, set_locale, translator};
-echo t("welcome", ["name" => $name]);         // "Welcome, Ada" or "ようこそ、Ada さん"
-echo tn("cart.items", $count);                // "1 item", "3 items"
-echo translator()->date($order->placed);      // "Nov 5, 2026", "2026/11/05"
-```
+echo t(&quot;welcome&quot;, [&quot;name&quot; =&gt; $name]);         // &quot;Welcome, Ada&quot; or &quot;ようこそ、Ada さん&quot;
+echo tn(&quot;cart.items&quot;, $count);                // &quot;1 item&quot;, &quot;3 items&quot;
+echo translator()-&gt;date($order-&gt;placed);      // &quot;Nov 5, 2026&quot;, &quot;2026/11/05&quot;
+</pre>
 
 
 `[i18n]` in phv.toml lists the locales; each has a catalog `lang/<locale>.toml`,
@@ -1009,9 +1009,9 @@ message and inserts `Html` parameters (a link inside a sentence).
 
 ### class Translator
 
-```phv
+<pre lang="phv">
 final class Translator
-```
+</pre>
 
 The messages and formats of one locale.
 
@@ -1027,17 +1027,17 @@ The messages and formats of one locale.
 
 ### function translator
 
-```phv
+<pre lang="phv">
 function translator(): Translator
-```
+</pre>
 
 The translator of the request's locale (see `locale()`).
 
 ### function locale
 
-```phv
+<pre lang="phv">
 function locale(): string
-```
+</pre>
 
 The request's locale: the one `set_locale()` chose, or the best of the
 `[i18n] locales` for the request's `Accept-Language` (the default locale
@@ -1045,17 +1045,17 @@ outside a request).
 
 ### function locales
 
-```phv
-function locales(): list<string>
-```
+<pre lang="phv">
+function locales(): list&lt;string&gt;
+</pre>
 
 The locales of `[i18n]`, the default one first.
 
 ### function set_locale
 
-```phv
+<pre lang="phv">
 function set_locale(string $locale): bool
-```
+</pre>
 
 Uses `$locale` for the rest of the request if it is one of the locales of
 `[i18n]` (in any letter case, with `-` or `_`), and returns whether it is.
@@ -1063,33 +1063,33 @@ Another value (from a cookie or the path) leaves the locale as it was.
 
 ### function best_locale
 
-```phv
+<pre lang="phv">
 function best_locale(string $acceptLanguage): string
-```
+</pre>
 
 The best of the locales of `[i18n]` for an `Accept-Language` value, or the default.
 
 ### function t
 
-```phv
-function t(string $key, map<string, string> $params = []): string
-```
+<pre lang="phv">
+function t(string $key, map&lt;string, string&gt; $params = []): string
+</pre>
 
 `translator()->t(...)`: the message `$key` in the request's locale.
 
 ### function tn
 
-```phv
-function tn(string $key, int $count, map<string, string> $params = []): string
-```
+<pre lang="phv">
+function tn(string $key, int $count, map&lt;string, string&gt; $params = []): string
+</pre>
 
 `translator()->tn(...)`: the plural message `$key` for `$count`.
 
 ### function t_html
 
-```phv
-function t_html(string $key, map<string, Html> $params = []): Html
-```
+<pre lang="phv">
+function t_html(string $key, map&lt;string, Html&gt; $params = []): Html
+</pre>
 
 `translator()->html(...)`: the message escaped, with `Html` parameters.
 
@@ -1098,20 +1098,20 @@ function t_html(string $key, map<string, Html> $params = []): Html
 
 std.image — reading, resizing and writing images: PNG, JPEG, GIF and WebP.
 
-```phv
+<pre lang="phv">
 import std.http.request;
 import std.image.Image;
-```
+</pre>
 
 
-```phv
-$file = request()->file("avatar");
+<pre lang="phv">
+$file = request()-&gt;file(&quot;avatar&quot;);
 if ($file != null) {
 $img = Image::fromUpload($file);          // ValueError if it is not an image
-$img->cover(256, 256)->saveTo("storage/avatars/7.webp");
+$img-&gt;cover(256, 256)-&gt;saveTo(&quot;storage/avatars/7.webp&quot;);
 }
-Image::open("storage/photos/1.jpg")->fit(800)->send(quality: 80);
-```
+Image::open(&quot;storage/photos/1.jpg&quot;)-&gt;fit(800)-&gt;send(quality: 80);
+</pre>
 
 
 The format is found from the bytes, never from a file name or a declared type.
@@ -1122,9 +1122,9 @@ What is written never carries the source's metadata (EXIF, GPS, comments).
 
 ### class Image
 
-```phv
+<pre lang="phv">
 final class Image
-```
+</pre>
 
 An image: its size and format, and the steps that make it from its source. It never changes; each step returns a new one.
 

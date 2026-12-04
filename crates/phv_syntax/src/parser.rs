@@ -39,7 +39,12 @@ pub fn parse_module_within(
             d.add_note("close the `<select>`: what follows this output is checked outside one, where older browsers would still read a `<title>` or `<style>` as markup inside it");
             d
         } else {
-            Diagnostic::error(format!("the {what} ends inside a tag, comment, `<script>`/`<style>` or `<svg>`"), span)
+            Diagnostic::error(
+                format!(
+                    "the {what} ends inside a tag, comment, `<script>`/`<style>`, `<svg>`, `<template>` or `<noscript>`"
+                ),
+                span,
+            )
         };
         d.add_note(
             "close everything the template opens: its output is `Html`, which can be joined with other `Html` values",
@@ -602,7 +607,7 @@ impl Parser {
         if self.halted || checked.iter().all(|at| self.html.same_place(at)) {
             return;
         }
-        let mut d = Diagnostic::error("this jump leaves the HTML inside a tag, attribute, comment or `<script>`", span);
+        let mut d = Diagnostic::error("this jump leaves the HTML inside a tag, attribute, comment or `<script>`, or at the start of a `<template>`", span);
         d.add_note(
             "close what was opened before `break`, `continue`, `return` or `throw`: the output that follows \
              would otherwise land in the wrong place",

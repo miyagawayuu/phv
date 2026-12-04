@@ -39,11 +39,18 @@ fn param(header: &str, key: &str) -> Option<String> {
 pub fn clean_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     // Also drop characters that are special in Windows paths (`:` streams, wildcards).
-    let cleaned: String = base.chars().filter(|c| !c.is_control() && !":<>\"|?*".contains(*c)).collect();
+    // And the bidi controls and line separators, which make a name show as
+    // another (`a\u{202e}txt.exe` as `aexe.txt`); device names are those of
+    // `safefs` (found by the 22nd assessment, A-3: `COM¹.txt`, `CONIN$` and
+    // U+202E were kept).
+    let hidden = |c: char| {
+        matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{061c}')
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+    };
+    let cleaned: String = base.chars().filter(|c| !c.is_control() && !hidden(*c) && !":<>\"|?*".contains(*c)).collect();
     let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4);
+    let reserved = phv_std::safefs::is_device_name(&cleaned);
     if cleaned.is_empty() {
         "upload".into()
     } else if reserved {
@@ -120,5 +127,12 @@ mod tests {
         assert_eq!(clean_filename("a.txt:stream"), "a.txtstream");
         assert_eq!(clean_filename("evil.php. . "), "evil.php");
         assert_eq!(clean_filename("CON.txt"), "_CON.txt");
+        // 22nd assessment, A-3.
+        assert_eq!(clean_filename("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(clean_filename("CONIN$"), "_CONIN$");
+        assert_eq!(clean_filename("con .txt"), "_con .txt");
+        assert_eq!(clean_filename("a\u{202e}txt.exe"), "atxt.exe");
+        assert_eq!(clean_filename("a\u{2028}b\u{2066}c"), "abc");
+        assert_eq!(clean_filename("COMA.txt"), "COMA.txt");
     }
 }

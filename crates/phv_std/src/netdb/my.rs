@@ -1,6 +1,8 @@
 // ----- MySQL -----------------------------------------------------------------
 
-use super::handle::{is_local_host, needs_new_timeout, out_of_memory, remaining, Kind, TIMEOUT_MARGIN_MS};
+use super::handle::{
+    is_local_host, local_socket, needs_new_timeout, out_of_memory, remaining, Kind, TIMEOUT_MARGIN_MS,
+};
 use super::jobs_add::JobsTx;
 use super::pg::{check_statement, network_cause};
 use super::pool::{lock, Driver, Pooled};
@@ -65,6 +67,14 @@ pub(super) struct MyConn {
 /// is over, whatever state the statement left (found by the re-attack of the
 /// 21st assessment: `ROLLBACK; START TRANSACTION; UPDATE …` in a procedure
 /// lost the work before it unseen).
+///
+/// The server also reports every change of a session variable
+/// (`session_track_system_variables = '*'`): a change of one of the
+/// `session_track_*` settings, by the script or a procedure, could hide the
+/// next end, so it counts as the end of an open transaction, and the settings
+/// are made again at once (found by the 22nd assessment, B-1: a procedure
+/// that lowered the setting to `STATE` first ran `ROLLBACK; START
+/// TRANSACTION; …` unseen again).
 #[derive(Default)]
 struct TxTrack {
     /// Whether the server reports the state (it took the setting).
@@ -76,8 +86,10 @@ struct TxTrack {
     ended: bool,
 }
 
-/// Asks the server to report the transaction's state (see `TxTrack`).
-const TRACK_TX: &str = "SET SESSION session_track_transaction_info = 'CHARACTERISTICS'";
+/// Asks the server to report the transaction's state and the changes of
+/// session variables (see `TxTrack`).
+const TRACK_TX: &str =
+    "SET SESSION session_track_transaction_info = 'CHARACTERISTICS', session_track_system_variables = '*'";
 
 /// Whether the transaction of state `old` is over in state `new` (see `TxTrack`).
 pub(super) fn tx_over(old: &[u8; 8], new: &[u8; 8]) -> bool {
@@ -95,6 +107,7 @@ impl MyConn {
         }
         let mut new = None;
         let mut boundary = false;
+        let mut retracked = false;
         if let Ok(changes) = self.conn.session_state_changes() {
             for info in &changes {
                 match info.decode() {
@@ -105,19 +118,57 @@ impl MyConn {
                     }
                     // Reported when a transaction began or ended.
                     Ok(SessionStateChange::TransactionCharacteristics(_)) => boundary = true,
+                    Ok(SessionStateChange::SystemVariables(vars)) => {
+                        retracked |= vars.iter().any(|v| v.name_bytes().starts_with(b"session_track_"));
+                    }
                     _ => {}
                 }
             }
         }
         // (A result set ends with a reply of its own, which carries nothing: no reply is read twice.)
-        if boundary && self.tx.state[0] != b'_' {
+        if (boundary || retracked) && self.tx.state[0] != b'_' {
             self.tx.ended = true;
+        }
+        if retracked {
+            use mysql::prelude::Queryable;
+            // What the settings were changed to is not looked at: set again.
+            // A connection where that fails is not used again.
+            if self.conn.query_drop(TRACK_TX).is_err() {
+                self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.tx.ended = true;
+            }
         }
         if let Some(new) = new {
             if tx_over(&self.tx.state, &new) {
                 self.tx.ended = true;
             }
             self.tx.state = new;
+        }
+    }
+
+    /// After a statement that may have run a procedure (`may_call`) in an
+    /// open transaction: whether the settings that report its end are still
+    /// PHV's. A procedure (or a function before it) can change them without
+    /// the server reporting it (`session_track_system_variables = ''` is not
+    /// reported), and then end the transaction and begin another unseen; so
+    /// settings found changed count as the end, and are made again (22nd
+    /// assessment, B-1).
+    pub(super) fn check_tracking(&mut self, text: &str) {
+        use mysql::prelude::Queryable;
+        if !self.tx.on || self.tx.state[0] == b'_' || !super::pg::may_call(text) {
+            return;
+        }
+        let r: Result<Option<(Option<String>, Option<String>)>, _> = self
+            .conn
+            .query_first("SELECT @@session.session_track_transaction_info, @@session.session_track_system_variables");
+        if let Ok(Some((Some(info), Some(vars)))) = &r {
+            if info.eq_ignore_ascii_case("CHARACTERISTICS") && vars == "*" {
+                return;
+            }
+        }
+        self.tx.ended = true;
+        if r.is_err() || self.conn.query_drop(TRACK_TX).is_err() {
+            self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -366,7 +417,12 @@ pub(super) fn my_connect(
 ) -> Result<MyConn, String> {
     // The parser's own message could quote the URL, which may hold a password.
     let opts = mysql::Opts::from_url(url).map_err(|_| "the URL is not a valid MySQL URL".to_string())?;
-    let local = opts.get_socket().is_some() || is_local_host(&opts.get_ip_or_hostname());
+    // A socket is local, but a Windows named pipe may be on another machine
+    // (`\\host\pipe\mysql`, over SMB; found by the 22nd assessment).
+    let local = match opts.get_socket() {
+        Some(s) => local_socket(s),
+        None => is_local_host(&opts.get_ip_or_hostname()),
+    };
     // `require_ssl` in the URL is kept even when phv.toml would allow plain connections.
     let tls = opts.get_ssl_opts().is_some() || spec.tls.unwrap_or(!local);
     let ssl = match (tls, opts.get_ssl_opts().cloned()) {
@@ -747,7 +803,7 @@ pub(super) fn my_query(vm: &mut Vm, c: &mut Pooled<MyConn>, q: &Value) -> R {
     let mut convert_error = None;
     let mut over = false;
     let result: Result<(), mysql::Error> = (|| {
-        let mut result = c.get().conn.exec_iter(text, my_params(params))?;
+        let mut result = c.get().conn.exec_iter(&text, my_params(params))?;
         let Some(set) = result.iter() else { return Ok(()) };
         let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
         out = ResultRows::new(columns.iter().map(|col| col.name_str().into_owned()));
@@ -771,6 +827,7 @@ pub(super) fn my_query(vm: &mut Vm, c: &mut Pooled<MyConn>, q: &Value) -> R {
         Ok(())
     })();
     c.get().note_tx();
+    c.get().check_tracking(&text);
     if kill.disarm() {
         c.broken = true;
     }
@@ -803,6 +860,7 @@ pub(super) fn my_execute(vm: &mut Vm, c: &mut Pooled<MyConn>, q: &Value) -> R {
         r = c.get().conn.query_drop(&text);
     }
     c.get().note_tx();
+    c.get().check_tracking(&text);
     if r.is_ok() {
         c.get().note_xa(&text);
     }

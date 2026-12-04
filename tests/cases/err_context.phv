@@ -15,7 +15,7 @@ bool $c = true;
 <script>var c = "</scripts>"; var d = <?= $q ?>;</script>
 <!--><script>var e = <?= $q ?>;</script>
 <!-- --!><script>var f = <?= $q ?>;</script>
-<script><!--<script></script>var g = <?= $q ?>;</script>-->
+<script><!--<script></script>var g = <?= $q ?>;--></script>
 <iframe srcdoc="<?= $q ?>"></iframe>
 <a href="&#x20;<?= $q ?>">an entity is not the end of the scheme</a>
 <a href="j<?= $q ?>">nor is a letter</a>

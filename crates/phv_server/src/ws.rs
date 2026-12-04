@@ -365,6 +365,7 @@ pub async fn events(
     };
     let head = req.method() == hyper::Method::HEAD;
     let abort = req.extensions().get::<crate::Abort>().cloned();
+    let h2 = req.version() == hyper::Version::HTTP_2;
     let id = phv_std::random_hex(16);
     let origin = Origin { method: hyper::Method::GET, uri: req.uri().clone(), headers: req.headers().clone() };
     let outbox = state.hub.lock().unwrap_or_else(|e| e.into_inner()).register(&id);
@@ -377,8 +378,12 @@ pub async fn events(
         }
     };
     // Two events in flight; the rest waits in the outbox (`MAX_QUEUED`).
-    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(2);
-    let mut r = Response::new(RespBody::Stream(rx));
+    // Events come in pieces of a frame (`counted_twice_within`): room for
+    // all a stream may hold, as two whole events had before; what is in it
+    // is counted, and bounded, by `STREAM_HELD` and the events' budget.
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(STREAM_HELD / crate::body::FRAME + 2);
+    let feed = crate::body::Feed::new(rx);
+    let mut r = Response::new(RespBody::Stream(feed.clone()));
     let h = r.headers_mut();
     h.insert(hyper::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
     h.insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -399,10 +404,17 @@ pub async fn events(
     tokio::spawn(async move {
         let _slot = slot;
         let held = Held::new();
-        let me = Registered { held: held.clone(), abort: abort.clone() };
+        let cutter = Cutter {
+            feed: Arc::downgrade(&feed),
+            abort: if h2 { None } else { abort },
+            held: held.clone(),
+            server: st.events_buffered.clone(),
+        };
+        drop(feed);
+        let me = Registered { held: held.clone(), cutter: cutter.clone() };
         st.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), me);
         let conn = Conn { state: st.clone(), script, params, ip, origin, outbox, kept };
-        conn.stream_events(tx, held, abort).await;
+        conn.stream_events(tx, held, cutter).await;
         st.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         st.hub.lock().unwrap_or_else(|e| e.into_inner()).unregister(&id);
     });
@@ -412,7 +424,35 @@ pub async fn events(
 /// An open event stream as the others see it (`State::streams`).
 pub struct Registered {
     held: Arc<Held>,
+    cutter: Cutter,
+}
+
+/// Ends a stream that holds output its client does not take, freeing that
+/// output at once: what waits in its body (`Feed::cut`), and over HTTP/1.1
+/// its connection, which holds the rest. Over HTTP/2 the connection carries
+/// other requests and is kept: it holds at most a frame of the stream's
+/// (found by the 22nd assessment, A-5).
+/// The body is only looked at, not kept: when the connection drops it, the
+/// channel's receiver goes with it, which is how the stream learns its
+/// client left (found by the tests of the first fix).
+#[derive(Clone)]
+struct Cutter {
+    feed: std::sync::Weak<crate::body::Feed>,
     abort: Option<crate::Abort>,
+    held: Arc<Held>,
+    server: Arc<AtomicUsize>,
+}
+
+impl Cutter {
+    fn now(&self) {
+        if let Some(feed) = self.feed.upgrade() {
+            feed.cut();
+        }
+        self.held.release(&self.server);
+        if let Some(a) = &self.abort {
+            a.now();
+        }
+    }
 }
 
 /// A stream that has held output this long without sending all of it may be
@@ -449,6 +489,17 @@ impl Watch<'_> {
         self.held.held_for().is_some_and(|d| d >= self.drain)
     }
 
+    /// Hands the pieces of an event to the connection one at a time.
+    async fn send_all(&mut self, pieces: Vec<bytes::Bytes>) -> Sent {
+        for piece in pieces {
+            match self.send(piece).await {
+                Sent::Yes => {}
+                other => return other,
+            }
+        }
+        Sent::Yes
+    }
+
     /// Hands `chunk` to the connection when it takes it, watching meanwhile
     /// that the stream does not hold output for too long.
     async fn send(&mut self, chunk: bytes::Bytes) -> Sent {
@@ -483,14 +534,12 @@ impl Watch<'_> {
 /// events' budget had no room for it: drops the connections of the other
 /// streams that have held output for `MAKE_ROOM_AFTER`, then tries again
 /// for up to `ROOM_WAIT`.
-async fn make_room(st: &State, me: &str, held: &Arc<Held>, bytes: Vec<u8>) -> Result<bytes::Bytes, Vec<u8>> {
+async fn make_room(st: &State, me: &str, held: &Arc<Held>, bytes: Vec<u8>) -> Result<Vec<bytes::Bytes>, Vec<u8>> {
     {
         let streams = st.streams.lock().unwrap_or_else(|e| e.into_inner());
         for (id, s) in streams.iter() {
             if id != me && s.held.held_for().is_some_and(|d| d >= MAKE_ROOM_AFTER) {
-                if let Some(a) = &s.abort {
-                    a.now();
-                }
+                s.cutter.now();
             }
         }
     }
@@ -528,13 +577,8 @@ impl Conn {
     /// the script closes it or the server stops; then runs the Close event.
     ///
     /// `held` is what the stream has handed over and the connection has not
-    /// sent yet; `abort` drops the stream's connection.
-    async fn stream_events(
-        self,
-        tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
-        held: Arc<Held>,
-        abort: Option<crate::Abort>,
-    ) {
+    /// sent yet; `cutter` ends the stream and frees it.
+    async fn stream_events(self, tx: tokio::sync::mpsc::Sender<bytes::Bytes>, held: Arc<Held>, cutter: Cutter) {
         let st = self.state.clone();
         let mut ping = tokio::time::interval(EVENT_PING_EVERY);
         ping.tick().await;
@@ -614,7 +658,7 @@ impl Conn {
                                 }
                             },
                         };
-                        match w.send(chunk).await {
+                        match w.send_all(chunk).await {
                             Sent::Yes => {}
                             Sent::Gone => break 'conn,
                             Sent::Cut => {
@@ -667,9 +711,7 @@ impl Conn {
         let Watch { mut check, .. } = w;
         drop(tx);
         if cut && held.bytes() > 0 {
-            if let Some(a) = &abort {
-                a.now();
-            }
+            cutter.now();
         }
         if !stopping {
             let ev = self.event(WsEvent::Close, String::new());
@@ -679,9 +721,7 @@ impl Conn {
             // HTTP/2, what was left after the end of the stream was not watched).
             while held.bytes() > 0 {
                 if held.held_for().is_some_and(|d| d >= drain) {
-                    if let Some(a) = &abort {
-                        a.now();
-                    }
+                    cutter.now();
                     break;
                 }
                 check.tick().await;

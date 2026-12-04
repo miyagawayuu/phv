@@ -2551,10 +2551,10 @@ Regression tests are named after what they check, in each crate's tests and in `
   `unions_are_no_wider_than_written_ones_and_fit_at_once`, `many_traits_used_by_one_class_check_at_once`; `doc.rs`:
   `markdown_prose_makes_no_markup`; `lsp.rs`: `refuses_long_and_deep_uris`, `project_walks_are_bounded`.
 
-## 33. Dependency advisories after 1.3.3 (2026-12-04)
+## 33. Dependency advisories before 1.3.3 (2026-12-04)
 
 Not an assessment: advisories that appeared after the twenty-first, fixed as they came. The twenty-second
-assessment, before 1.3.4, covers these changes with the rest.
+assessment, before 1.3.3 (§34), covers these changes with the rest.
 
 | Where | Advisory | Fix |
 |---|---|---|
@@ -2566,3 +2566,153 @@ assessment, before 1.3.4, covers these changes with the rest.
 
 Verification: `cargo audit --deny warnings` and `npm audit` in `.github/deploy` and `editors/vscode` find nothing; a
 clean `npm ci --ignore-scripts` gives a working `wrangler` 4.171.0; the extension's grammar tests pass and it packages.
+
+## 34. Twenty-second Assessment: the Whole Implementation (before 1.3.3)
+
+Date: 2026-12-04. Scope: everything at ad6b8e9, the 1.3.3 candidate: 1.3.2 as released, §32's fixes, and what came
+after them, none of which had been attacked: the speedups taken from the PHP 8.6 engine (constant folding and
+literal merging, frameless `yield from` relays, builtins computed without a call), the dates without `chrono`, and
+§33's dependency changes. Every earlier fix was attacked again.
+
+Ten reviewers each took one area, as in §32: the web server; the standard library's database clients; the compiler
+and the JIT; generators and exceptions; templates and the tracker; the tools, CI and the supply chain; jobs and the
+stores; sign-in and tokens; the running system as a whole; dates and `std.image`. They attacked a release build
+locally, with fake identity providers, PostgreSQL 17, MySQL 8.4 and Redis 7 in Docker, and Chrome and parse5 for
+templates; each finding was confirmed with a PoC and its presence in 1.3.2 checked. The JIT was compared with the
+interpreter on about 15,300 random programs, generators on 5,022 programs run eight or nine ways each (about 43,000
+runs), templates on about 1.2 million generated pages against parse5,
+the stores with about 360,000 requests, and the running server over 429,850 mixed requests with every body
+compared: no request saw another's data. Dates were compared with 1.3.2 on 23,500 cases and the image decoders fed
+88,500 inputs; the ages and checksums of 325 crates and 321 npm packages were read from their registries; 92 JWT
+cases and 55 sign-in cases found nothing. Every finding was then fixed with regression tests, and a re-attack of
+the code the fixes added followed (three reviewers, about 34,000 more programs and 900,000 more templates); it
+found a way around R25-1's first fix and R25-18 to R25-21, which were fixed and checked in turn.
+
+### Summary of Results
+
+| Severity | Count | Fix |
+|---|---:|---|
+| Critical | 0 | — |
+| High | 1 | Fixed (the re-attack found a way around the first fix) |
+| Medium | 5 | Fixed (two regressions of the candidate) |
+| Low | 16 | Fixed or narrowed (see the residual risks; four found by the re-attack); one is a release rule |
+| Info | 13 | Fixed or documented |
+
+### High
+
+| # | Finding | Fix |
+|---|---|---|
+| R25-1 | A `<col>` first in a `<template>` puts browsers in the "in column group" mode, where every start tag but `<col>` and `<template>` is ignored: in `<template><col><textarea></template><svg></textarea><script>…`, the tracker read the `<textarea>` and browsers did not, so an SVG opened that the tracker never saw, and the next `<script>`, which had the page's nonce, ran a visitor's escaped value as SVG script text (Chrome, parse5); also in 1.3.2 | The tracker keeps a stack of open `<template>`s (at most 256) and refuses a `<col>` first in one, also in inserted `Html` placed there; a template may not end inside an open `<template>` or `<noscript>`. The re-attack found the first fix's jumps compared only how many templates were open: `</template><template>` and a `break` in a loop left a template at its start where the code after the loop read it as not, and a `<col>` there was allowed; a jump may no longer leave a template at its start where it lands after one that is not |
+
+### Medium
+
+| # | Finding | Fix |
+|---|---|---|
+| R25-2 | The compiler found a string's constant by the address and length of its text; folding and literal merging made strings that were freed at once, so a later string of the same length at the same address became the earlier one: `"ad" . "min"` compiled to `"gu" . "est"`'s constant, and an access check compared the wrong role (51 of 200 folded strings wrong, in both engines, kept by the bytecode cache). Not in 1.3.2 | Strings are found by their text; the address is used only for long strings, which the program holds for the whole compilation |
+| R25-3 | R24-9 again: at its bound the shared rate-limit store gave up the oldest key not yet at its limit, so a visitor who kept a key one short of its limit and sent one hit with a fresh key between rounds had the count lifted (10,000 password guesses checked against 5 a day). Not in 1.3.2 | No key is given up in Redis before its window ends; a new key that finds the site full is counted in the server process until there is room |
+| R25-4 | A Redis job whose `attempts` was not a number, or whose key was not a hash, failed in the take script after it had been leased, so every lease took it again: 20 such entries stopped every job of the site for good (a way around R24-30, by another writer of the database); an id whose job was gone cost a second each; also in 1.3.2 | The entry is checked before it is leased; a damaged one is given up as failed with a message, and an id without its job is passed at once |
+| R25-5 | `phv serve` answered any `Host` in development mode, so a page whose name an attacker pointed at `127.0.0.1` (DNS rebinding) could read the developer's pages, error details and session as its own; also in 1.3.2 | On a loopback address in development mode, only an IP address, `localhost`, a name under `.localhost` or a name of `[server] hosts` is answered, others get `421 Misdirected Request`; `[server] hosts` limits the names in every mode |
+| R25-6 | Behind an HTTP/2 reverse proxy (`[server] h2c`), an event stream ended while it still held output dropped the whole connection, so one visitor who did not read their stream failed every other visitor's request on the proxy's connection; also in 1.3.2 | Only the stream is ended and what it held freed; the connection and its other requests go on (see R25-19) |
+
+### Low
+
+| # | Finding | Fix |
+|---|---|---|
+| R25-7 | Literal merging had no size limit: 2.4 KB of source joining a 1 MiB constant 400 times took 1.6 GB to compile, in `phv check` and at server start too, even if never run. Not in 1.3.2 | Folding and merging stop at 4,096 bytes; longer joins are left to run time, where the memory limit counts them |
+| R25-8 | A frameless `yield from` relay kept the first value it passed on for the whole chain, so a large first value stayed counted against the memory limit (out of memory where 1.3.2 fitted). Not in 1.3.2 | The relays' saved values are emptied when the chain runs frameless |
+| R25-9 | Every exception thrown while a frameless chain ran built the whole logical stack, up to 10,000 relays: exception-heavy code at depth 9,000 ran 17–25 times slower (3.8 seconds against 0.23). Not in 1.3.2 | Only the 50 innermost and 50 outermost frames are collected, as without relays: 0.12 seconds; traces are the same as without relays |
+| R25-10 | The time limit counted one step for a resume that walked a whole frameless chain to its leaf, so a chain 9,990 deep overran a short limit about threefold (1.1 seconds under 0.3). Not in 1.3.2 | The walk counts its depth: 0.4 seconds, as without relays |
+| R25-11 | A page served as XHTML, SVG or XML is read by an XML parser, for which a `</script>` inside a script's `<!--` comment does not end the script; the tracker checks HTML, so text after it was markup to the tracker and script to the browser; also in 1.3.2 | A `</script>` after a `<!--` the script has not closed with `-->` is refused; the specification says templates are checked as HTML, and what XML reads otherwise (see the residual risks) |
+| R25-12 | Around R24-25: a session could lower `session_track_transaction_info` to `STATE`, or `session_track_system_variables` (directly, in a procedure or through `PREPARE`), and a procedure's `ROLLBACK; START TRANSACTION` was no longer seen, so `transaction()` returned as if it had committed (a lost update). Not in 1.3.2, which did not see it at all | A change of either variable is reported by the server and ends the transaction with an error; both are set again. After a `CALL` or `EXECUTE` in a transaction both are read back |
+| R25-13 | A Redis session store's byte count or a session's size that was not a number made every session save of the site fail, for good (no visitor could sign in); also in 1.3.2 | The scripts mend damaged bookkeeping: a count that is not a number is counted again from the sizes, a key of the wrong type is removed |
+| R25-14 | The in-process rate-limit table gave up the oldest key not at its limit first, so a count one short of its limit went at the next eviction (four guesses per 10,001 requests); also in 1.3.2 | Keys go by their hits, the fewest first (giving one up gives back what it counted), at as many those not at their limit. The re-attack found the first fix, which took keys not at their limit by how near they were to it, still lost the count when the flood's keys had a limit of one |
+| R25-15 | The request line in the console and the text access log kept C1 controls (U+009B, an 8-bit CSI), U+0085, U+2028 and bidi overrides, and the JSON log kept the last three raw; also in 1.3.2 | Method and path are escaped as every other log text is (R17-19), in each format |
+| R25-16 | `phv doc --format md` wrote code as fenced blocks, which a renderer without fences (pedantic Markdown) reads as text with markup: a comment's example made an `<img onerror>`; also in 1.3.2 | Code is an escaped `<pre lang="phv">` block, shown the same in every dialect; the website renders it as code |
+| R25-17 | The language server looked for each open document's project again on every project request (34.6 seconds for a workspace-symbol request with 1,000 documents open); also in 1.3.2 | A document's project is found when it is opened or saved, and kept: 5.0 seconds (see R25-29) |
+| R25-18 | Found by the re-attack, in R25-7's first fix: folding bounded each string, not their sum: 240,000 joins of two different 2 KiB constants, in a function never called, made as many 4 KiB constants (2.7 GB to compile 2.4 MB of source, 234 MB in 1.3.2). Not in 1.3.2 | Folding and merging make at most 4 MiB of strings in a compilation; past that joins are left to run time |
+| R25-19 | Found by the re-attack, around R25-6: an HTTP/2 stream given no flow-control window is never polled, so a cut stream was not reset, and after 30 seconds without a byte taken the server dropped the whole connection; any large response a visitor did not read did the same; also in 1.3.2 | A stalled HTTP/2 connection is closed with GOAWAY: the requests on it have 10 more seconds to finish |
+| R25-20 | Found by the re-attack, around R25-5: the admin port answered any `Host`, so a rebound page read a development server's `/metrics`; and a development server on `0.0.0.0` or `::`, reachable on the loopback address too, answered any name; also in 1.3.2 | The admin port follows the site's rule; a development server on every address follows the loopback rule (names without a dot, a machine's own, are answered) |
+| R25-21 | Found by the re-attack, around R25-4: a Redis job store's byte count that was not a number made every `enqueue()` of the site fail for good, and a damaged entry given up kept its bytes counted; also in 1.3.2 | A count that is not a number is counted again from the waiting and running jobs; a damaged entry given up gives its bytes back |
+| R25-22 | Six crates of `Cargo.lock` were less than 14 days old (`jiff` and `jiff-core` 1.1.0, `pin-project-lite` 0.2.19 among them) | None is yanked, all checksums equal the index; under R24-44's rule the release is tagged once all are 14 days old |
+
+### Info
+
+| # | Finding | Fix |
+|---|---|---|
+| R25-23 | An upload's name kept Windows device names written `COM¹`, `CONIN$` or `CON .txt`, and bidi controls | Bidi controls and line separators are removed; device names are found as `safefs` finds them and get a `_` in front |
+| R25-24 | A page could send `Content_Length`, `Content.Length` or `Transfer_Encoding` beside the real framing headers | Response headers are checked with `HttpClient`'s spelling rule (R24-38), and `proxy-*` too |
+| R25-25 | A template could end inside an open `<noscript>` | Refused (with R25-1) |
+| R25-26 | The method of a request was compared with `POST`, `PUT`, `PATCH` and `DELETE` for CSRF, so a lowercase `post` was not checked (a browser sends no such form) | Every method but `GET`, `HEAD` and `OPTIONS` is checked |
+| R25-27 | A MySQL URL with `socket=` counted as on this machine, so TLS was not required, also for a Windows named pipe on another host (`\\host\pipe\…`) | A socket is local unless it is a pipe path naming another host |
+| R25-28 | `min()` and `max()` of floats skip a NaN, a list's `min()` and `max()` keep it | Documented |
+| R25-29 | `workspace/symbol` has no time budget and parses every project file after its 500 answers | Left (see the residual risks) |
+| R25-30 | Young npm packages in the lockfiles (the deploy tooling's `wrangler` 4.171.0 with a beta `miniflare`) | None has an advisory; the deploy tooling runs only in CI |
+| R25-31 | The documents spoke of 1.3.3 as released and of this assessment as "before 1.3.4"; the changelog named tzdb 2026a, where 2026f is bundled | Corrected |
+| R25-32 | On Windows `TZ` now picks the zone, and one that is not valid gives UTC | Documented |
+| R25-33 | A local time in a gap of more than an hour cannot be made; also in 1.3.2 | Documented |
+| R25-34 | At the edges of the year range a local time can be made that cannot be shown (a `ValueError`, never a wrong date) | Left |
+| R25-35 | While a site's shared rate-limit store is full, each server process counts new keys for itself, so a key may reach its limit once per process (a consequence of R25-3's fix) | Documented |
+
+### Residual Risks
+
+- Pages served as XHTML, SVG or XML are checked as HTML. CDATA sections and entities that `<!DOCTYPE>` defines are
+  read differently by XML; such pages must avoid markup that the two can read two ways.
+- `workspace/symbol` in the language server may take seconds with hundreds of large files in a project.
+- While a site's shared rate-limit store is full, new keys are counted per server process (§32). A count in the
+  process's table can be pushed out by a flood that brings about nine tenths of the table nearer their limits.
+- The server's worst case can pass the demo's 512 MB machine if every worker is pushed to its limits at once (not
+  measured; `workers` can be set lower).
+- A leap second (`TIME '23:59:60'`) is sent to PostgreSQL as `24:00:00`, as in 1.3.2. An issuer written in another
+  case or form than the provider writes it (`HTTP://127.0.0.1`) is not taken for the same one, which the provider
+  never does. A WebSocket's origin check compares hosts, not schemes: `http://site` may open `wss://site`, which
+  matters only to a network attacker on plain HTTP.
+- An HTTP/2 stream given no window keeps its place among the connection's eight until the client resets it or the
+  connection is closed (as any slow reader does), with the frames it had taken, at most a few of 64 KB, which no
+  longer count against the events' budget once the stream is cut.
+- Upload names keep zero-width characters (U+200B, U+FEFF, U+00AD); a trace of an exception leaving a `foreach` over
+  a generator does not show the generator's frames (as in 1.3.2).
+- §32's residual risks remain. HTTP/2 over TLS, Firefox and Safari were not run.
+
+### Verification
+
+The PoCs were run again against the fixed release build (before → after):
+- templates: the `<template><col>` breakout, which ran the visitor's script in Chrome, the same through a loop's
+  `break` (the re-attack), the `</script>` in a script's comment and a template ending in `<noscript>` → each refused
+  at check time;
+- the folded-string twin check: 51 of 200 wrong → 0; the role check: `alice is admin` → `alice is guest`; 400 joins
+  of a 1 MiB constant: 1.6 GB to compile → 0.07 seconds; 240,000 joins of 2 KiB constants (the re-attack): 2,688 MB
+  → 238 MB (234 in 1.3.2);
+- the frameless chain: out of memory → `done`; 20,000 exceptions at depth 9,000: 3.8 seconds → 0.12; a 9,990-deep
+  chain under 0.3 seconds: 1.1 seconds → 0.4;
+- the shared rate limit full of 99,999 limited keys: 198 password guesses checked in 247 requests → 5 (5 in 2,000);
+  the process table: 17 guesses checked in 3 cycles of fresh keys (130,000 in all) → 5 (12 refused);
+- 20 damaged Redis jobs: no job ran in 15 minutes → the job ran at once; a damaged job byte count: every `enqueue()`
+  answered 500 → 200; a damaged session byte count: no visitor could sign in → signed in;
+- DNS rebinding of a development server: pages read → `421`, also on `0.0.0.0` and on the admin port; an unread event
+  stream on a shared HTTP/2 connection: the other request lost → answered after 2 seconds; a request sent just
+  before the connection stalled (the re-attack): lost at 31 seconds → answered at 31.6;
+- MySQL's lowered tracking, in a script, a procedure, a function, a trigger and through `PREPARE`: a lost update →
+  `transaction()` throws, and tracking is set again;
+- the language server with 1,000 documents open: 34.6 seconds → 5.0; `phv doc` in pedantic Markdown: an `<img>` →
+  escaped text.
+
+All tests passed on Windows against PostgreSQL 17, MySQL 8.4 and Redis 7, with clippy (`-D warnings`) and rustfmt,
+but three that fail on the assessment's machine also at ad6b8e9 (local TLS and connections: its security software
+inspects local traffic); CI runs them on Linux, Windows and macOS.
+
+### Regression tests
+
+Regression tests are named after what they check, in each crate's tests and in `tests/cases`
+(`folded_string_constants`, `generators_relay_memory`, `generators_relay_trace`, `err_template_col`,
+`err_script_comment_end`, `err_template_end`, `err_template_jump`). Some of the others:
+- `htmlctx.rs`: `a_script_end_in_an_open_comment_is_refused` and the template-stack tests;
+- `phv_server`: `a_rebound_name_is_not_answered_in_local_development`,
+  `json_log_lines_escape_what_forges_or_hides_lines`; `sse_h2_cut.rs`:
+  `an_unread_stream_is_ended_without_the_connection`; `h2_stall.rs`:
+  `a_stalled_stream_lets_the_other_requests_finish`; `config.rs`: `server_hosts_are_host_names`;
+- `netdb::ratelimit`: `the_shared_store_keeps_within_its_bound_and_keeps_every_key`; `ratelimit`:
+  `a_count_near_its_limit_outlasts_a_flood_of_fresh_keys`; `netdb::sessions`:
+  `damaged_redis_session_bookkeeping_is_mended`; `netdb::jobs_run`: `a_damaged_redis_job_entry_does_not_stop_the_queue`,
+  `a_damaged_redis_job_byte_count_is_counted_again`; `netdb`: `the_mysql_transaction_state_tells_when_a_transaction_ended`;
+- `phv_std`: `server_headers_are_found_in_every_spelling`; `multipart.rs`: the upload-name tests; `compile_cost.rs`:
+  `folded_joins_are_bounded_in_all`.

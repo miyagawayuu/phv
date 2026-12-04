@@ -954,6 +954,17 @@ up to its end tag. `<mglyph>` and `<malignmark>` are errors in HTML inside SVG o
 where they have closed the HTML elements before them on their own); right inside a MathML text element (`<mi>`,
 `<mtext>`...) they are fine. `<frameset>` is an error: browsers that take it ignore every tag after it but `<frame>`,
 `<frameset>` and `<noframes>`, also the start tag of a `<textarea>`, whose text they then read as markup.
+`<col>` right inside a `<template>` (before any element other than those that may come before `<body>`, such as
+`<meta>` or `<style>`) is an error, also in `Html` inserted there: browsers then read the template in the mode of a
+column group, where they ignore every start tag but `<col>` and `<template>`. A `break`, `continue`, `return` or
+`throw` may not leave a `<template>` at its start (closed and opened again) where it lands after one that is not, so
+that a `<col>` there is still found. A template may not end inside an open
+`<template>` or `<noscript>`. `</script>` after a `<!--` the script opened and did not close with `-->` is an error:
+it ends the script in HTML, but not in a page served as XHTML or SVG.
+
+Templates are checked as HTML. A page served with an XML type (`application/xhtml+xml`, `image/svg+xml`, `text/xml`)
+is parsed by XML rules, which differ in other ways too (a CDATA section anywhere, entities defined in a `<!DOCTYPE>`):
+write such pages without markup the tracker and an XML parser could read in two ways.
 
 | Location | Example | Treatment |
 |---|---|---|
@@ -1055,12 +1066,20 @@ phv serve examples/site --port 8080
   `Vary` names the request headers a response depends on: the server adds `Accept-Encoding` (compressible text),
   `Origin` (`[cors]`) and `Accept-Language` (std.i18n) to the `Vary` fields the page set, as one field that keeps
   every name the page gave.
-  Version information such as `Server` / `X-Powered-By` is not sent. Scripts cannot set transport headers such as `Content-Length`.
+  Version information such as `Server` / `X-Powered-By` is not sent. Scripts cannot set transport headers such as `Content-Length`,
+  nor `proxy-*` headers, also when written with `_` or `.` (`Content_Length`), which a gateway may read as the same header.
 - A page runs for any request method (it reads it from `request()->method`) but `TRACE` and `CONNECT`, which get
   `405 Method Not Allowed` without running a page. Static files answer only `GET` and `HEAD` (others get 405).
 - In development mode, the details of compile errors and runtime errors are shown in the browser. Development mode is the default only
   when listening on `127.0.0.1` / `localhost` (it can be set explicitly with `--dev` / `--prod`). **Behind a reverse proxy, which
   reaches the server on `127.0.0.1`, use `--prod`**: otherwise visitors see the details (the server prints a note at startup).
+- In development mode on a loopback address or on every address (`--host 0.0.0.0` or `::`), a request is answered
+  only when its `Host` is an IP address, `localhost`, a name under `.localhost`, a name without a dot (a machine's
+  own), or a name of `[server] hosts`; others get `421 Misdirected Request`. A web page whose own name an attacker
+  points at `127.0.0.1` after it loaded (DNS rebinding) would otherwise read the development server's pages, error
+  details and sessions as its own. Elsewhere the server answers every name, or with `[server] hosts` only the names
+  listed (`"example.com"`; `".example.com"` for it and its subdomains, at most 256). The admin port follows the same
+  rule.
 - Ctrl-C or SIGTERM (`docker stop`) stops the server gracefully: it stops accepting connections and lets running requests
   finish, for at most `[server] shutdown_timeout` seconds (default 30).
 
@@ -1086,8 +1105,9 @@ tls_key = "/etc/letsencrypt/live/example.com/privkey.pem"
 - HTTP/2 connections: at most 8 requests open at once on one connection, 64 KB of request headers, 64 KB a client
   may send before the server reads it (on each request and on the connection), and 16 KB of each response waiting
   for the client, so one connection holds about what an HTTP/1.1 connection does. Request bodies count against the
-  body budget from their first byte. A connection whose responses the client takes nothing of for 30 seconds is
-  dropped, and one without a request for 30 seconds is closed (at most 10 seconds later). Requests share the
+  body budget from their first byte. A connection whose responses the client takes nothing of for 30 seconds, and
+  one without a request for 30 seconds, is closed: it takes no new request, and those under way have 10 more seconds
+  (a proxy's connection carries other visitors' requests). Requests share the
   workers, the request limits and the rate limit with HTTP/1.1. The authority of the request target (HTTP/2's
   `:authority`, or an absolute target such as `GET http://example.com/ HTTP/1.1`) replaces the `host` field; one with
   user information (`user@host`) and a request with two `Host` fields are answered with 400.
@@ -1436,7 +1456,7 @@ session()->destroy();                 // log out
 
 ### CSRF protection
 
-For `POST`, `PUT`, `PATCH`, and `DELETE` requests in a format that browsers can send from other sites
+For requests of every method but `GET`, `HEAD` and `OPTIONS` (in any case: `post` too) in a format that browsers can send from other sites
 (`application/x-www-form-urlencoded`, `multipart/form-data`, `text/plain`, or no Content-Type),
 the server checks a token before running the script. If the token is missing or wrong, the response is 403.
 
@@ -1499,7 +1519,8 @@ if ($file != null) {
 }
 ```
 
-`name` is the file name sent by the client, with the directory part and control characters removed.
+`name` is the file name sent by the client, with the directory part, control characters, bidirectional controls
+and line separators removed (a Windows device name such as `CON` or `COM¹` gets a `_` in front).
 Do not use it in the destination path. The request body is limited to 8 MB in total.
 
 Saved files are outside `public/`, so send them back with `response()->file($path, $type = "")`. The bytes of the file
@@ -2060,11 +2081,12 @@ events.onmessage = (e) => console.log(e.data);
   find no room; one that took its last event less than a second ago skips the event instead.
 - A stream must get back to having sent everything within 30 seconds, or it is ended. So a client that reads only a
   little now and then cannot keep its output counted.
-- When a stream is ended while it still holds output, its connection is dropped at once (over HTTP/2, with the other
-  requests on it), so what it held is freed; the browser connects again. A stream that the script closes may still
+- When a stream is ended while it still holds output, what it held is freed at once: over HTTP/1.1 its connection is
+  dropped, over HTTP/2 the stream alone is ended and the other requests on the connection go on; the browser
+  connects again. A stream that the script closes may still
   send what it holds, within the same 30 seconds.
-- When the budget is full, a stream that has sent everything drops the connections of the streams that have held
-  output for a second, waits up to 0.2 seconds for room, and skips the event if there is still none (delivery is at
+- When the budget is full, a stream that has sent everything ends the streams that have held output for a second
+  (as above), waits up to 0.2 seconds for room, and skips the event if there is still none (delivery is at
   most once). Ended streams and skipped events count as `output` in `phv_rejected_total`. So clients that do not
   read cannot end the streams of those that do, nor slow down pages, nor make readers miss events for more than
   about a second.
@@ -2452,7 +2474,8 @@ the IANA time zone database bundled with PHV, the same on every platform; names 
 | `Duration::seconds/minutes/hours/days/weeks($n)`, `plus`, `minus`, `totalMinutes()`, `totalHours()`, `totalDays()`, `toText()` | `toText()` is like `1d 2h 3m 4s` |
 
 - A local time that happens twice when clocks go back is the earlier one; one that does not happen when they go
-  forward is moved past the gap (02:30 becomes 03:30).
+  forward is moved past the gap (02:30 becomes 03:30), by up to an hour: a time in a longer gap (the day Samoa
+  skipped, 2011-12-30 in `Pacific/Apia`) is a `ValueError`, and `parse()` gives `null`.
 - `plus(Duration::days(1))` is exactly 24 hours later, while `addDays(1)` is the same local time on the next day: the
   two differ across a change of clocks.
 - An unknown zone throws `ValueError`.
@@ -2825,11 +2848,11 @@ rate_limit_reset("login:" . ip_group(request()->ip));
   server, in keys starting with `phv:ratelimit:` that expire with their window. The windows are told apart by the
   Redis server's clock, so the clocks of the server processes do not matter (while processes of 1.3.2 or earlier
   count on the same server, their clocks must still agree with it). The server holds at most 100,000 keys of a site
-  (of a namespace, see "Sessions"; the bookkeeping is under `phv:ratelimits:<namespace>:`): when a new key finds them
-  all in use, the key that has gone longest without reaching its limit is discarded. A key at its limit is never
-  discarded there before its window ends: while every key of the site is at its limit, a new key is counted in the
-  server process that got the request instead (each process counts for itself, under the rule of the next item),
-  and on the Redis server again once it has room. If the server cannot be reached,
+  (of a namespace, see "Sessions"; the bookkeeping is under `phv:ratelimits:<namespace>:`), and discards none before
+  its window ends (a discarded count would let its visitor start again): when a new key finds them all in use, it is
+  counted in the server process that got the request instead (each process counts for itself, under the rule of the
+  next item), and on the Redis server again once it has room. While a site is full, a key may so reach its limit once
+  in each process, and once more on the Redis server. If the server cannot be reached,
   `rate_limit()` returns `false` (a limit that cannot be counted refuses), `rate_limit_reset()` throws
   `DatabaseError`, and `requests_per_minute` counts in the process; each failure is logged. After such a failure the
   server is not asked again for 5 seconds: meanwhile every call fails the same way at once, without waiting for it.
@@ -2839,10 +2862,11 @@ rate_limit_reset("login:" . ip_group(request()->ip));
   a second.
 - The same key is counted separately for each window length (you can apply both 5 per minute and 50 per day).
   `rate_limit_reset($key)` forgets the windows of that key, of every length, and of no other key. The process holds at most 100,000 keys and refuses none:
-  when a new key finds them all in use, a tenth is discarded, keys that have not reached their limit first (the oldest
-  first), so a flood of keys does not release keys that are currently limited. Only when fewer than a tenth have not
-  reached their limit are limited keys discarded, those whose window ends soonest first: a limit can be lost before
-  its window ends only after about 90,000 other keys have been taken to their limit with windows that end after it.
+  when a new key finds them all in use, a tenth is discarded: the keys with the fewest hits first (discarding a key
+  gives its visitor back what it counted), at as many hits those that have not reached their limit, then those whose
+  window ends soonest. So a flood of new keys does not release a limited key, nor a count one short of its limit: to
+  lose a key of four hits takes about 90,000 other keys brought to four hits or more, and a limit of one is lost
+  only after about 90,000 other keys have been taken to their limit with windows that end after it.
 - `requests_per_minute` counts IPv6 addresses grouped by /64. Do the same in keys: `ip_group($ip)` returns the /64 of
   an IPv6 address (and an IPv4 address as it is), as in `rate_limit("login:" . ip_group(request()->ip), 5, 60)`, since one
   visitor can use any address of their network.
@@ -2907,6 +2931,7 @@ store_namespace = "blog"    # the site's name in shared stores (default: [projec
 workers = 16            # scripts running at once (default: two per CPU, at least 8)
 streams_per_address = 4 # pages streaming with flush() at once from one address (default: workers / 4, at least 2; 0: no limit)
 static_max_age = 3600   # Cache-Control max-age of static files (default: revalidate each time)
+hosts = ["example.com", ".example.com"]  # host names answered (default: any; in development on 127.0.0.1 only localhost)
 compress = true         # gzip text responses (default)
 access_log = "logs/access.log"   # also append the access log to this file
 access_log_format = "json"       # "text" (default) or "json"
@@ -2982,7 +3007,7 @@ create files at the root of a drive), in the shared temporary directory, and on 
 | `json_encode_pretty(any): string`, `json_decode_as(string)` | Typed JSON (§14, JSON) |
 | `dump(any): void` | Equivalent to `var_dump` |
 | `raw(string): Html`, `escape(string): Html`, `htmlspecialchars(string): Html`, `nl2br(string): Html` | §13 |
-| `intdiv`, `abs`, `min`, `max`, `floor`, `ceil`, `round`, `sqrt`, `fmod` | Numeric |
+| `intdiv`, `abs`, `min`, `max`, `floor`, `ceil`, `round`, `sqrt`, `fmod` | Numeric (`min` and `max` of floats skip a NaN and may return either zero of `-0.0` and `0.0`; a list's `min()` and `max()` keep a NaN) |
 | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log(x)` / `log(x, base)`, `log10`, `log2`, `hypot`, `pi()` | Mathematics (float) |
 | `clamp(x, min, max)` | int or float |
 | `random_float(): float` | In `[0, 1)`, from the operating system's random source |
@@ -3143,7 +3168,8 @@ time is charged to the call stack every thousand steps, so a short function may 
 `phv doc [paths]` writes a reference of the exported functions, classes, constants and type aliases of the modules
 under `paths`, with their public members and the `/** ... */` comment before each, and the `//` comment at the top
 of each file. `--format md` writes one Markdown file instead of one HTML page (`-o` chooses the file; the default is
-`doc/index.html` or `doc/api.md`); `--std` documents the standard library's modules (see
+`doc/index.html` or `doc/api.md`; code is written as escaped HTML in `<pre lang="phv">`, which every Markdown dialect
+shows as it is); `--std` documents the standard library's modules (see
 [stdlib.md](stdlib.md)). A constructor whose promoted parameters are not all public is left out, as is a
 declaration without `export`.
 
@@ -3626,17 +3652,20 @@ Planned, in this order. Each release is audited before it is published, as befor
   elements in place, generators that suspend and resume faster), and the fixes of the audit's §32: the template
   check, the time limit on the way back out of a recursion and in straight-line code, shared rate limits, appends,
   Windows file access relative to directory handles, MySQL transactions, and limits in `phv fmt`, the type
-  checker and the language server.
-- **1.3.4** (in progress): what fits PHV of the PHP 8.6 engine's speed ([study, Japanese](../bench/php86-study.ja.md)).
-  The relays of a `yield from` chain get no frames while the generator at its end runs (they get them when it returns
+  checker and the language server. Also what fits PHV of the PHP 8.6 engine's speed
+  ([study, Japanese](../bench/php86-study.ja.md)), and the fixes of the audit's §34 (the template check of
+  `<template>`, the `Host` of a development server, HTTP/2 event streams, string constants, the Redis stores and
+  rate limits, MySQL transactions). The relays of a `yield from` chain get no frames while the generator at its end runs (they get them when it returns
   or an exception leaves it, and traces and the depth limit count them meanwhile, so programs see no difference). The
   interpreter computes builtins that take constant time (`strlen()`, `count()`, `min()`, `floor()` ...) without
   calling them, the JIT compiles `min()` and `max()` of ints, and the compiler folds expressions of constants that
   cannot fail.
   Dates no longer use the unmaintained `chrono` and `chrono-tz` crates: the calendar, parsing and formatting are
   PHV's own (accepting and writing exactly what they did), and the zones come from `jiff` with the IANA database
-  bundled (2026a, was 2025b). On Windows the system's zone now follows the IANA database too, so `date()` shows
+  bundled (2026f, was 2025b). On Windows the system's zone now follows the IANA database too, so `date()` shows
   historical offsets (Japan's summer time of 1948–1951, local mean time before 1888) as it does on Linux and macOS.
+  The `TZ` environment variable now picks the system's zone on Windows as elsewhere (an IANA name or a POSIX rule);
+  a `TZ` that is neither gives UTC.
 
 Some features are left out on purpose, because they work against the design principles (§1): `eval`, variable
 variables, static properties and global variables, references (`&$x`), truthiness, `===`, `@`, `goto`, magic

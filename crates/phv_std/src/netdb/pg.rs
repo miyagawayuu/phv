@@ -787,6 +787,16 @@ fn first_word_may_be(text: &str, words: &[&str]) -> bool {
     len == 0 || words.iter().any(|w| t[..len].eq_ignore_ascii_case(w))
 }
 
+/// Whether a MySQL statement may run a procedure: `CALL`, or `EXECUTE` of a
+/// prepared statement (which may be a `CALL`). Every reading of its comments
+/// counts.
+pub(crate) fn may_call(text: &str) -> bool {
+    first_word_may_be(text, &["CALL", "EXECUTE"])
+        && all_readings(text, 1, Dialect::MySql)
+            .iter()
+            .any(|w| matches!(w.first().map(String::as_str), Some("CALL" | "EXECUTE")))
+}
+
 /// Whether a statement written as SQL may undo writes of the open
 /// transaction: `ROLLBACK` (also `ROLLBACK TO SAVEPOINT`), `ABORT`,
 /// `XA ROLLBACK`. Every reading of its comments counts (std.orm then forgets

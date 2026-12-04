@@ -719,3 +719,25 @@ fn unions_are_no_wider_than_written_ones_and_fit_at_once() {
     assert_eq!(out, "1");
     assert!(took < Duration::from_secs(30), "took {took:?}");
 }
+
+/// Joins of constants folded at compile time are bounded in all, not only
+/// each (found by the re-attack of the 22nd assessment's fixes: 240,000
+/// joins of two 2 KiB constants, in a function never called, took 2.7 GB to
+/// compile, each join a constant of its own). Past the bound they are left
+/// to run time.
+#[test]
+fn folded_joins_are_bounded_in_all() {
+    let mut src = String::new();
+    for i in 0..100 {
+        src += &format!("const K{i} = \"{}\";\n", format!("{i:04}").repeat(512));
+    }
+    src += "function never(): list<string> {\n    return [\n";
+    for i in 0..10_000 {
+        src += &format!("        K{} . K{},\n", i % 100, i / 100);
+    }
+    src += "    ];\n}\necho strlen(K1 . K2), \"\\n\";\n";
+    let (out, peak, _) = compile_src("folded_joins", src);
+    assert_eq!(out, "4096\n");
+    // 10,000 joins of 4 KiB, each held twice by the constant pool: 80 MB.
+    assert!(peak < 40 << 20, "{peak} bytes");
+}
