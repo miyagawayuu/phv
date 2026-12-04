@@ -2487,3 +2487,19 @@ macOS で走らせる。`bench/` のベンチマークを 1.3.2 と比べて
   `defaults_of_arguments_left_out_are_counted`、`diagnostics_are_bounded`、
   `unions_are_no_wider_than_written_ones_and_fit_at_once`、`many_traits_used_by_one_class_check_at_once`。`doc.rs`:
   `markdown_prose_makes_no_markup`。`lsp.rs`: `refuses_long_and_deep_uris`、`project_walks_are_bounded`。
+
+## 33. 1.3.3 のあとの依存関係の勧告(2026-12-04)
+
+診断ではなく、第 21 回のあとに出た勧告を、出たときに直したもの。1.3.4 の前の第 22 回の診断で、ほかの変更と
+あわせて調べる。
+
+| 場所 | 勧告 | 修正 |
+|---|---|---|
+| `Cargo.lock` | RUSTSEC-2026-0592: `url` 2.5.8 は入れ子の `blob:` URL で `Url::origin()` がスタックを使い果たす | `url` 2.5.9 |
+| `Cargo.lock` | `pin-project-lite` 0.2.17 が取り下げられた | 0.2.19 |
+| `Cargo.lock` | RUSTSEC-2026-0543 / 0555: `chrono` と `chrono-tz` は保守されていない(既知の脆弱性はない) | 両方を外した。日付は PHV 自身(`phv_std::dates`)、タイムゾーンは IANA のデータベースを同梱した `jiff`。chrono と並べて動かし、受け付けるものと書き出すものに違いがないことを確かめた。監査はどちらの通知も無視しない |
+| `.github/deploy` | GHSA-37g9-w4hg-h9qr(high): 8.23.0 より前の `ws` は pong の返信を際限なくためさせられる。固定した `wrangler` 4.151.1 の miniflare 経由 | `wrangler` 4.171.0(`ws` 8.23.1)。その `undici` は 7.30.2 なので、`undici` 7.30.1 の上書きは外した。Dependabot は固定そのものを変えられなかった |
+| `editors/vscode` | 拡張機能の上書きが(以前の勧告のために)固定していた `minimatch` 11.0.3 が、その後の勧告の対象(11.0.8 で修正) | 上書きを 11.0.10 にした。拡張機能に同梱する `vscode-languageclient` と `vsce` が使う |
+
+検証: `cargo audit --deny warnings` と、`.github/deploy`・`editors/vscode` の `npm audit` は何も見つけない。
+`npm ci --ignore-scripts` からの `wrangler` 4.171.0 が動く。拡張機能の文法テストが通り、パッケージを作れる。

@@ -2550,3 +2550,19 @@ Regression tests are named after what they check, in each crate's tests and in `
   `defaults_of_arguments_left_out_are_counted`, `diagnostics_are_bounded`,
   `unions_are_no_wider_than_written_ones_and_fit_at_once`, `many_traits_used_by_one_class_check_at_once`; `doc.rs`:
   `markdown_prose_makes_no_markup`; `lsp.rs`: `refuses_long_and_deep_uris`, `project_walks_are_bounded`.
+
+## 33. Dependency advisories after 1.3.3 (2026-12-04)
+
+Not an assessment: advisories that appeared after the twenty-first, fixed as they came. The twenty-second
+assessment, before 1.3.4, covers these changes with the rest.
+
+| Where | Advisory | Fix |
+|---|---|---|
+| `Cargo.lock` | RUSTSEC-2026-0592: `url` 2.5.8 overflows the stack in `Url::origin()` on nested `blob:` URLs | `url` 2.5.9 |
+| `Cargo.lock` | `pin-project-lite` 0.2.17 was yanked | 0.2.19 |
+| `Cargo.lock` | RUSTSEC-2026-0543 / 0555: `chrono` and `chrono-tz` are unmaintained (no known vulnerability) | Both removed: dates are PHV's own (`phv_std::dates`), zones come from `jiff` with the IANA database bundled. A side-by-side run against chrono found no difference in what is accepted or written; the audit ignores neither notice any more |
+| `.github/deploy` | GHSA-37g9-w4hg-h9qr (high): `ws` before 8.23.0 can be made to queue pong replies without bound, through the pinned `wrangler` 4.151.1's miniflare | `wrangler` 4.171.0 (`ws` 8.23.1). Its `undici` is 7.30.2, so the `undici` 7.30.1 override is gone. Dependabot could not change the pin itself |
+| `editors/vscode` | `minimatch` 11.0.3, the version the extension's override pinned (for an earlier advisory), is affected by later ones (fixed in 11.0.8) | The override is 11.0.10. `vscode-languageclient`, which ships in the extension, and `vsce` use it |
+
+Verification: `cargo audit --deny warnings` and `npm audit` in `.github/deploy` and `editors/vscode` find nothing; a
+clean `npm ci --ignore-scripts` gives a working `wrangler` 4.171.0; the extension's grammar tests pass and it packages.
