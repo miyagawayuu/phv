@@ -215,21 +215,21 @@ and generators, with and without JIT.
 
 | Benchmark | PHV (JIT) | PHV (interpreter) | CPython 3.13 |
 |---|---:|---:|---:|
-| `fib(30)` (recursive calls) | 6.7 ms | 82 ms | 92 ms |
-| 10 million loop iterations | 12 ms | 284 ms | 342 ms |
-| Concatenating 1 million characters | 15 ms | 19 ms | 65 ms |
-| Mandelbrot 300×300 (floats) | 4.1 ms | 228 ms | 189 ms |
-| Building 1 million strings from numbers | 250 ms | 280 ms | 343 ms |
-| map / filter / sum over 1 million elements | 132 ms | 132 ms | 84 ms |
-| 200,000 map updates | 27 ms | 33 ms | 33 ms |
-| Sieve of Eratosthenes up to 1 million (`list<bool>`) | 57 ms | 145 ms | 103 ms |
-| Building and summing a list of 1 million floats | 20 ms | 66 ms | 74 ms |
+| `fib(30)` (recursive calls) | 6.8 ms | 86 ms | 94 ms |
+| 10 million loop iterations | 12 ms | 288 ms | 342 ms |
+| Concatenating 1 million characters | 15 ms | 19 ms | 67 ms |
+| Mandelbrot 300×300 (floats) | 4.2 ms | 229 ms | 187 ms |
+| Building 1 million strings from numbers | 264 ms | 291 ms | 344 ms |
+| map / filter / sum over 1 million elements | 134 ms | 136 ms | 83 ms |
+| 200,000 map updates | 30 ms | 34 ms | 34 ms |
+| Sieve of Eratosthenes up to 1 million (`list<bool>`) | 56 ms | 145 ms | 105 ms |
+| Building and summing a list of 1 million floats | 20 ms | 65 ms | 73 ms |
 | Appending to a property with `.=` 200,000 times | 8.2 ms | 8.4 ms | 327 ms |
-| 1 million string comparisons (`==`) | 18 ms | 45 ms | 39 ms |
-| Escaping 200,000 strings for HTML | 43 ms | 43 ms | 88 ms |
-| Creating 1 million objects | 90 ms | 129 ms | 98 ms |
-| Throwing and catching 100,000 exceptions | 23 ms | 23 ms | 13 ms |
-| Sorting 200,000 elements with `sortBy` | 195 ms | 194 ms | 260 ms |
+| 1 million string comparisons (`==`) | 18 ms | 44 ms | 40 ms |
+| Escaping 200,000 strings for HTML | 44 ms | 44 ms | 92 ms |
+| Creating 1 million objects | 90 ms | 125 ms | 97 ms |
+| Throwing and catching 100,000 exceptions | 24 ms | 23 ms | 12 ms |
+| Sorting 200,000 elements with `sortBy` | 196 ms | 196 ms | 248 ms |
 
 The JIT compiles functions and methods whose values are all `int`, `bool`, `float` or `string`, nullable ones,
 lists and maps of them, or objects. Lists, maps and objects are handled by the interpreter's own code, so the gain

@@ -1,0 +1,315 @@
+{
+  "commit": "5f3de1c",
+  "dirty": false,
+  "date": "2026-12-04T10:09:05Z",
+  "machine": {
+    "os": "Microsoft Windows 11 Pro",
+    "cpu": "AMD Ryzen 9 5950X 16-Core Processor",
+    "cores": 32
+  },
+  "binary": "phv.exe",
+  "binary_bytes": 28560896,
+  "runs": 5,
+  "rows": [
+    {
+      "id": "fib",
+      "label": "fib(30) (recursive calls)",
+      "jit_ms": 6.8,
+      "interp_ms": 85.5,
+      "jit_runs_ms": [
+        7.3,
+        6.8,
+        6.8,
+        7.9,
+        7.1
+      ],
+      "interp_runs_ms": [
+        86.2,
+        96.0,
+        100.4,
+        85.5,
+        87.9
+      ]
+    },
+    {
+      "id": "loop",
+      "label": "10 million loop iterations",
+      "jit_ms": 12.5,
+      "interp_ms": 287.8,
+      "jit_runs_ms": [
+        13.2,
+        12.6,
+        12.5,
+        13.3,
+        13.3
+      ],
+      "interp_runs_ms": [
+        294.1,
+        289.5,
+        292.0,
+        288.3,
+        287.8
+      ]
+    },
+    {
+      "id": "append",
+      "label": "Concatenating 1 million characters",
+      "jit_ms": 15.1,
+      "interp_ms": 19.0,
+      "jit_runs_ms": [
+        16.2,
+        16.0,
+        15.1,
+        18.0,
+        23.6
+      ],
+      "interp_runs_ms": [
+        19.8,
+        19.4,
+        19.4,
+        19.0,
+        19.0
+      ]
+    },
+    {
+      "id": "mandelbrot",
+      "label": "Mandelbrot 300x300 (floats)",
+      "jit_ms": 4.2,
+      "interp_ms": 229.4,
+      "jit_runs_ms": [
+        4.2,
+        4.2,
+        4.2,
+        4.5,
+        4.7
+      ],
+      "interp_runs_ms": [
+        229.4,
+        238.9,
+        233.9,
+        236.0,
+        229.6
+      ]
+    },
+    {
+      "id": "concat",
+      "label": "Building 1 million strings from numbers",
+      "jit_ms": 263.7,
+      "interp_ms": 290.9,
+      "jit_runs_ms": [
+        272.5,
+        268.4,
+        263.7,
+        271.8,
+        278.6
+      ],
+      "interp_runs_ms": [
+        317.3,
+        295.6,
+        293.9,
+        313.0,
+        290.9
+      ]
+    },
+    {
+      "id": "map_filter",
+      "label": "map / filter / sum over 1 million elements",
+      "jit_ms": 133.9,
+      "interp_ms": 136.2,
+      "jit_runs_ms": [
+        138.5,
+        137.8,
+        134.1,
+        140.1,
+        133.9
+      ],
+      "interp_runs_ms": [
+        164.9,
+        136.2,
+        138.3,
+        150.4,
+        136.3
+      ]
+    },
+    {
+      "id": "map_updates",
+      "label": "200,000 map updates",
+      "jit_ms": 29.8,
+      "interp_ms": 34.0,
+      "jit_runs_ms": [
+        29.8,
+        31.2,
+        29.8,
+        31.9,
+        29.9
+      ],
+      "interp_runs_ms": [
+        37.0,
+        34.0,
+        35.0,
+        34.8,
+        35.4
+      ]
+    },
+    {
+      "id": "sieve",
+      "label": "Sieve of Eratosthenes up to 1 million (list<bool>)",
+      "jit_ms": 56.4,
+      "interp_ms": 145.3,
+      "jit_runs_ms": [
+        57.6,
+        60.2,
+        56.4,
+        57.2,
+        56.5
+      ],
+      "interp_runs_ms": [
+        152.6,
+        148.7,
+        148.8,
+        147.5,
+        145.3
+      ]
+    },
+    {
+      "id": "list_floats",
+      "label": "Building and summing a list of 1 million floats",
+      "jit_ms": 20.3,
+      "interp_ms": 64.8,
+      "jit_runs_ms": [
+        20.5,
+        22.0,
+        20.3,
+        20.7,
+        20.7
+      ],
+      "interp_runs_ms": [
+        66.3,
+        68.5,
+        66.3,
+        68.7,
+        64.8
+      ]
+    },
+    {
+      "id": "prop_append",
+      "label": "Appending to a property with .= 200,000 times",
+      "jit_ms": 8.2,
+      "interp_ms": 8.4,
+      "jit_runs_ms": [
+        8.5,
+        8.6,
+        8.3,
+        8.2,
+        8.3
+      ],
+      "interp_runs_ms": [
+        8.8,
+        8.5,
+        8.6,
+        8.9,
+        8.4
+      ]
+    },
+    {
+      "id": "string_eq",
+      "label": "1 million string comparisons (==)",
+      "jit_ms": 18.4,
+      "interp_ms": 44.3,
+      "jit_runs_ms": [
+        18.7,
+        18.9,
+        18.4,
+        18.4,
+        19.2
+      ],
+      "interp_runs_ms": [
+        48.0,
+        45.2,
+        45.3,
+        45.2,
+        44.3
+      ]
+    },
+    {
+      "id": "escape",
+      "label": "Escaping 200,000 strings for HTML",
+      "jit_ms": 43.7,
+      "interp_ms": 44.1,
+      "jit_runs_ms": [
+        44.5,
+        44.1,
+        43.8,
+        43.7,
+        43.8
+      ],
+      "interp_runs_ms": [
+        44.4,
+        44.2,
+        44.1,
+        47.3,
+        44.4
+      ]
+    },
+    {
+      "id": "new_objects",
+      "label": "Creating 1 million objects",
+      "jit_ms": 90.4,
+      "interp_ms": 125.4,
+      "jit_runs_ms": [
+        93.1,
+        91.9,
+        90.9,
+        91.5,
+        90.4
+      ],
+      "interp_runs_ms": [
+        128.0,
+        126.7,
+        126.6,
+        130.3,
+        125.4
+      ]
+    },
+    {
+      "id": "throw_catch",
+      "label": "Throwing and catching 100,000 exceptions",
+      "jit_ms": 23.5,
+      "interp_ms": 23.4,
+      "jit_runs_ms": [
+        23.5,
+        25.0,
+        23.6,
+        23.9,
+        24.7
+      ],
+      "interp_runs_ms": [
+        24.3,
+        24.3,
+        23.7,
+        24.4,
+        23.4
+      ]
+    },
+    {
+      "id": "sort_by",
+      "label": "Sorting 200,000 elements with sortBy",
+      "jit_ms": 195.7,
+      "interp_ms": 196.2,
+      "jit_runs_ms": [
+        195.7,
+        198.5,
+        199.4,
+        197.6,
+        198.7
+      ],
+      "interp_runs_ms": [
+        198.9,
+        203.2,
+        196.2,
+        204.1,
+        198.7
+      ]
+    }
+  ]
+}
