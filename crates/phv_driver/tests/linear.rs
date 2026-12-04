@@ -346,7 +346,8 @@ echo $out, " ", $t, " ", count($rows), " ", count($as), " ", count($bs), " ", st
     let (out, _) = run_src("wrapped", src, limits);
     assert_eq!(out, "REPORT 100000 15000250000 100000 100000 100000 1300000 100000");
     // Copying at every pass copies more than 200 GB in all.
-    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+    // 20 seconds: CI's Windows runner takes over 10 in a debug build; copying at every pass takes minutes.
+    assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
 }
 
 /// What a returned call built is freed when its caller lets it go: an object
@@ -659,5 +660,6 @@ echo $t, " ", count($rows);
     let (out, _) = run_src("temporary", src, limits);
     assert_eq!(out, "3600420000 329999 2130000 28803408890 210000 60000");
     // Copying at every pass copies some 7 GB for each of the 25 uses.
-    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+    // 20 seconds: CI's Windows runner takes over 10 in a debug build; copying at every pass takes minutes.
+    assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
 }
